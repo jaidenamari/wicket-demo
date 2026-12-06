@@ -5,6 +5,7 @@ import {
   buildJudgeSystemPrompt,
   buildJudgeUserPayload,
 } from "../prompt.ts";
+import { killDetachedProcessTree } from "../ratchet.ts";
 import type {
   ConfiguredJudge,
   JudgeInput,
@@ -29,9 +30,10 @@ function runIsolatedHarnessProcess(options: {
       return;
     }
 
-    // Spawn in OS tmpdir() so the harness has zero working-directory access to the repository checkout.
+    // Spawn in OS tmpdir() as a detached process-group leader so timeouts kill the entire process tree.
     const child = spawn(command, args, {
       cwd: tmpdir(),
+      detached: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -51,11 +53,7 @@ function runIsolatedHarnessProcess(options: {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
       if (err) {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // already exited
-        }
+        killDetachedProcessTree(child);
         reject(err);
       } else {
         resolve(result ?? "");

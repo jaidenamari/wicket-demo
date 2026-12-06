@@ -189,12 +189,33 @@ export function resolveVerifiedMergeCandidate(options: {
     return { baseSha, headSha, mergeCommitSha: headSha, diffTreeSha: headSha };
   }
 
-  // Diverged branch without an explicit merge commit: compute exact merged tree via `git merge-tree --write-tree`.
+  // Diverged branch without an explicit merge commit: materialize an immutable 2-parent merge commit object
+  // in `.git/objects` so both diff classification AND detached-worktree check execution inspect the exact same merged tree!
   const treeSha = execFileSync("git", ["merge-tree", "--write-tree", baseSha, headSha], {
     cwd: repoDir,
     encoding: "utf8",
   }).trim();
-  return { baseSha, headSha, mergeCommitSha: headSha, diffTreeSha: treeSha };
+  const materializedMergeSha = execFileSync(
+    "git",
+    ["commit-tree", treeSha, "-p", baseSha, "-p", headSha, "-m", "Wicket merge candidate"],
+    {
+      cwd: repoDir,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Wicket Gate",
+        GIT_AUTHOR_EMAIL: "wicket@localhost",
+        GIT_COMMITTER_NAME: "Wicket Gate",
+        GIT_COMMITTER_EMAIL: "wicket@localhost",
+      },
+    }
+  ).trim();
+  return {
+    baseSha,
+    headSha,
+    mergeCommitSha: materializedMergeSha,
+    diffTreeSha: materializedMergeSha,
+  };
 }
 
 export function readGitDiffManifest(options: {

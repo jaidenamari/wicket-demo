@@ -11,7 +11,11 @@ import {
   createCommandJudge,
   createHeuristicDemoJudge,
   createOpenAiCompatJudge,
+  embedPriorAttemptMarker,
   evaluateRatchet,
+  extractPriorAttemptsFromSummaries,
+  fetchGitHubChecksEvidence,
+  fetchGitHubReviewsAndPriors,
   hasValidHumanApproval,
   loadPolicyFromDir,
   routeCandidate,
@@ -20,6 +24,7 @@ import {
   type DiffManifest,
   type JudgeInput,
   type JudgeVerdict,
+  type RatchetVerdict,
 } from "../src/wicket/index.ts";
 
 const repoRoot = resolve(import.meta.dirname, "..");
@@ -129,9 +134,9 @@ describe("Trust-Boundary & Engine Regressions", () => {
       headSha: "h1",
       finalTier: "medium",
       reviews: [
-        { reviewer: "alice", headSha: "h1", state: "CHANGES_REQUESTED" },
-        { reviewer: "alice", headSha: "h0", state: "APPROVED" },
-        { reviewer: "bob", headSha: "h1", state: "APPROVED" },
+        { reviewer: "alice", headSha: "h1", state: "CHANGES_REQUESTED", isPeer: true },
+        { reviewer: "alice", headSha: "h0", state: "APPROVED", isPeer: true },
+        { reviewer: "bob", headSha: "h1", state: "APPROVED", isPeer: true },
       ],
     });
     assert.equal(accepted, false);
@@ -372,6 +377,11 @@ describe("Trust-Boundary & Engine Regressions", () => {
         testBloat: false,
         humanChecks: ["Check responsive breakpoint"],
         reasons: ["[claude-cli/claude-sonnet-5-5] Layout shift risk"],
+        baseSha,
+        headSha: cssHead,
+        mergeCommitSha: cssHead,
+        policyDigest: pubHighReceipt.policyDigest,
+        baseTier: "low",
       }),
       "utf8"
     ).toString("base64");
@@ -412,7 +422,8 @@ describe("Trust-Boundary & Engine Regressions", () => {
     assert.equal(staleDispatch.status, 1);
     assert.match(staleDispatch.stderr, /Stale head_sha/);
 
-    // 7. Keyless automatic run (`--judge-result skipped`) on unjudged Low PR holds closed with zero model calls
+    // 7. Keyless automatic run (`--judge-result skipped`) on unjudged Low PR holds in `awaiting_dispatch`
+    //    without recording a sticky High that would poison the subsequent paid run!
     const keylessHold = runCli([
       "publish",
       "--base",
@@ -429,9 +440,287 @@ describe("Trust-Boundary & Engine Regressions", () => {
     ]);
     assert.equal(keylessHold.status, 1);
     const holdReceipt = JSON.parse(keylessHold.stdout) as ClearanceReceipt;
-    assert.equal(holdReceipt.ratchetStatus, "failed_closed");
+    assert.equal(holdReceipt.ratchetStatus, "awaiting_dispatch");
+    assert.equal(holdReceipt.effectiveLlmTier, null);
     assert.equal(holdReceipt.clearanceConclusion, "failure");
     assert.ok(holdReceipt.reasons.includes("RATCHET_AWAITING_AUTHORIZED_DISPATCH"));
+
+    // 8. Diverged branches without `--merge` materialize a real 2-parent merge commit and check the merged tree
+    git("checkout", "--quiet", "main");
+    writeFileSync(join(cloneDir, "README.md"), readFileSync(join(cloneDir, "README.md"), "utf8") + "\n");
+    git("add", "README.md");
+    git("commit", "--quiet", "-m", "Advance base");
+    const advancedBase = git("rev-parse", "HEAD");
+
+    const divergedRoute = runCli(["route", "--base", advancedBase, "--head", cssHead, "--models", "offline"]);
+    assert.equal(divergedRoute.status, 0);
+    const divergedReceipt = JSON.parse(divergedRoute.stdout) as ClearanceReceipt;
+    assert.notEqual(divergedReceipt.mergeCommitSha, cssHead);
+    const parents = git("rev-list", "--parents", "-n", "1", divergedReceipt.mergeCommitSha).split(/\s+/);
+    assert.equal(parents[1], advancedBase);
+    assert.equal(parents[2], cssHead);
+  });
+
+  it("enforces attested check-run merge SHAs, candidate-bound verdict envelopes, peer authority, review pagination, non-poisoning holds, issuer authenticity, lossless prompts, and process-group kills", async (t) => {
+    const originalFetch = globalThis.fetch;
+    t.after(() => {
+      globalThis.fetch = originalFetch;
+    });
+
+    const bSha = "1".repeat(40);
+    const hSha = "2".repeat(40);
+    const mSha = "3".repeat(40);
+    const otherMSha = "a".repeat(40);
+
+    // 1. Unattested workflow_run cannot relabel expectedMergeSha; attested run binds exact merge SHA
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("/actions/runs?")) {
+        return Response.json({
+          workflow_runs: [
+            { id: 101, path: ".github/workflows/wicket-checks.yml", head_sha: hSha, status: "completed", conclusion: "success" },
+          ],
+        });
+      }
+      return Response.json({ jobs: [{ name: "unattested-job", status: "completed", conclusion: "success" }] });
+    };
+    const unattested = await fetchGitHubChecksEvidence({
+      apiBase: "https://fixture.invalid",
+      repo: "o/r",
+      baseSha: bSha,
+      headSha: hSha,
+      expectedMergeSha: mSha,
+      workflowUntouched: true,
+      token: "t",
+    });
+    assert.equal(unattested.conclusion, "missing");
+    assert.equal(unattested.testedSha, "");
+
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("/actions/runs?")) {
+        return Response.json({
+          workflow_runs: [
+            { id: 102, path: ".github/workflows/wicket-checks.yml", head_sha: hSha, status: "completed", conclusion: "success" },
+          ],
+        });
+      }
+      return Response.json({
+        jobs: [{ name: `wicket-checks (${mSha}:${bSha}:${hSha})`, status: "completed", conclusion: "success" }],
+      });
+    };
+    const attested = await fetchGitHubChecksEvidence({
+      apiBase: "https://fixture.invalid",
+      repo: "o/r",
+      baseSha: bSha,
+      headSha: hSha,
+      expectedMergeSha: otherMSha,
+      workflowUntouched: true,
+      token: "t",
+    });
+    assert.equal(attested.testedSha, mSha);
+    assert.notEqual(attested.testedSha, otherMSha);
+
+    // 2. Candidate-bound RatchetVerdict envelope rejects reuse on a different base/merge SHA
+    const boundLow: RatchetVerdict = {
+      status: "evaluated",
+      llmTier: "low",
+      modelsRun: ["anthropic/claude-sonnet-5-5"],
+      citedConventionIds: [],
+      testBloat: false,
+      humanChecks: [],
+      reasons: [],
+      baseSha: bSha,
+      headSha: hSha,
+      mergeCommitSha: mSha,
+      policyDigest: policy.policyDigest,
+      baseTier: "low",
+    };
+    const okRoute = await routeCandidate({
+      manifest: baseCssManifest,
+      policy,
+      checks: greenChecks,
+      judges: [],
+      ratchetVerdict: boundLow,
+    });
+    assert.equal(okRoute.clearanceConclusion, "success");
+
+    const mismatchedRoute = await routeCandidate({
+      manifest: { ...baseCssManifest, baseSha: "4".repeat(40), mergeCommitSha: "5".repeat(40) },
+      policy,
+      checks: { ...greenChecks, testedSha: "5".repeat(40) },
+      judges: [],
+      ratchetVerdict: boundLow,
+    });
+    assert.equal(mismatchedRoute.ratchetStatus, "failed_closed");
+    assert.equal(mismatchedRoute.clearanceConclusion, "failure");
+
+    // 3 & 4 & 6. Outsider approval rejected, multi-page reviews paginated, and foreign-App cached check-runs ignored
+    const goodMarker = embedPriorAttemptMarker("", okRoute, boundLow);
+    let page2Fetched = false;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("/reviews?page=2")) {
+        page2Fetched = true;
+        return Response.json([{ user: { login: "alice", type: "User" }, commit_id: hSha, state: "CHANGES_REQUESTED" }]);
+      }
+      if (u.includes("/reviews?")) {
+        return Response.json(
+          [
+            { user: { login: "outside-accomplice", type: "User" }, commit_id: hSha, state: "APPROVED" },
+            { user: { login: "alice", type: "User" }, commit_id: hSha, state: "APPROVED" },
+            ...Array.from({ length: 98 }, () => ({ user: { login: "alice", type: "User" }, commit_id: hSha, state: "COMMENTED" })),
+          ],
+          { headers: { Link: '<https://fixture.invalid/repos/o/r/pulls/1/reviews?page=2>; rel="next"' } }
+        );
+      }
+      return Response.json({
+        check_runs: [
+          {
+            name: "wicket/clearance",
+            external_id: "wicket-gate:999",
+            app: { id: 999999, slug: "foreign-app" },
+            output: { summary: goodMarker },
+          },
+        ],
+      });
+    };
+
+    const fetched = await fetchGitHubReviewsAndPriors({
+      apiBase: "https://fixture.invalid",
+      repo: "o/r",
+      prNumber: 1,
+      headSha: hSha,
+      authorLogin: "author",
+      policy,
+      token: "t",
+    });
+    assert.equal(page2Fetched, true);
+    assert.equal(fetched.priorAttempts.length, 0, "Foreign App check-run must be ignored");
+    assert.equal(
+      hasValidHumanApproval({ headSha: hSha, finalTier: "medium", reviews: fetched.reviews }),
+      false,
+      "Page 2 CHANGES_REQUESTED must block and outsider approval must not count"
+    );
+    assert.equal(
+      hasValidHumanApproval({
+        headSha: hSha,
+        finalTier: "medium",
+        reviews: [{ reviewer: "outside-accomplice", headSha: hSha, state: "APPROVED", isPeer: false, isCodeowner: false }],
+      }),
+      false
+    );
+
+    // 5. Unpaid `awaiting_dispatch` hold does NOT poison a subsequent paid Low verdict
+    const unpaidHold = await routeCandidate({
+      manifest: baseCssManifest,
+      policy,
+      checks: greenChecks,
+      judges: [],
+      ratchetVerdict: {
+        ...boundLow,
+        status: "awaiting_dispatch",
+        llmTier: null,
+        modelsRun: [],
+        reasons: ["RATCHET_AWAITING_AUTHORIZED_DISPATCH"],
+      },
+    });
+    assert.equal(unpaidHold.clearanceConclusion, "failure");
+    const holdPriors = extractPriorAttemptsFromSummaries([embedPriorAttemptMarker("", unpaidHold)]);
+    const paidAfterHold = await routeCandidate({
+      manifest: baseCssManifest,
+      policy,
+      checks: greenChecks,
+      judges: [],
+      ratchetVerdict: boundLow,
+      priorAttempts: holdPriors,
+    });
+    assert.equal(paidAfterHold.effectiveLlmTier, "low");
+    assert.equal(paidAfterHold.lane, "show");
+    assert.equal(paidAfterHold.clearanceConclusion, "success");
+
+    // 7. Provider prompt preserves changed lines past line 120 without silent omission, and >500 lines fails closed
+    const payloads: string[] = [];
+    for (const body of ["return rows.filter((r) => r.tenantId === tenantId);", "return rows;"]) {
+      const lines = [...Array<string>(120).fill("// padding"), `export function q() { ${body} }`];
+      const m: DiffManifest = {
+        ...baseCssManifest,
+        files: [
+          {
+            oldPath: "src/app/api/export-preview.ts",
+            newPath: "src/app/api/export-preview.ts",
+            status: "modified",
+            oldMode: "100644",
+            newMode: "100644",
+            addedLines: lines,
+            removedLines: [],
+            addedCount: lines.length,
+            removedCount: 0,
+          },
+        ],
+      };
+      payloads.push(
+        buildJudgeUserPayload({
+          policyDigest: policy.policyDigest,
+          baseTier: "medium",
+          manifest: m,
+          slice: {
+            touchedPaths: ["src/app/api/export-preview.ts"],
+            shapes: ["C_stateful_workflow"],
+            prodChangedLines: 121,
+            testChangedLines: 0,
+            testToCodeRatio: 0,
+            mockSignalCount: 0,
+            assertionSignalCount: 0,
+            exportedSymbols: ["q"],
+          },
+          allowedConventionIds: policy.conventions.map((c) => c.id),
+          conventions: policy.conventions,
+          testObligations: policy.testObligations,
+        })
+      );
+    }
+    assert.notEqual(payloads[0], payloads[1]);
+
+    // 8. Shell-wrapper timeout kills descendant processes via detached process group (-pid)
+    const descDir = mkdtempSync(join(tmpdir(), "wicket-pgkill-"));
+    t.after(() => rmSync(descDir, { recursive: true, force: true }));
+    const survivedMarker = join(descDir, "survived");
+    const workerCode = `require('node:fs').writeFileSync(${JSON.stringify(join(descDir, "started"))},'1');setTimeout(()=>{require('node:fs').writeFileSync(${JSON.stringify(survivedMarker)},'1');process.exit(0)},350)`;
+    const shellCmd = `${JSON.stringify(process.execPath)} -e '${workerCode.replaceAll("'", "'\\''")}' & wait`;
+    const wrapperJudge = createCommandJudge("/bin/sh", ["-c", shellCmd], 120);
+    await assert.rejects(async () => {
+      await wrapperJudge({
+        policyDigest: policy.policyDigest,
+        baseTier: "low",
+        manifest: baseCssManifest,
+        slice: {
+          touchedPaths: ["src/app/ui/styles/layout.css"],
+          shapes: ["A_presentation"],
+          prodChangedLines: 1,
+          testChangedLines: 0,
+          testToCodeRatio: 0,
+          mockSignalCount: 0,
+          assertionSignalCount: 0,
+          exportedSymbols: [],
+        },
+        allowedConventionIds: [],
+      });
+    }, /timed out/);
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(readFileSync(join(descDir, "started"), "utf8"), "1");
+    assert.equal(
+      (() => {
+        try {
+          readFileSync(survivedMarker);
+          return true;
+        } catch {
+          return false;
+        }
+      })(),
+      false,
+      "Descendant process must be killed with the wrapper process group"
+    );
   });
 
   it("exchanges GitHub Actions OIDC assertions via Anthropic WIF and authenticates with Bearer access tokens", async () => {

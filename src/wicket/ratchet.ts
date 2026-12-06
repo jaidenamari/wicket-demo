@@ -1,6 +1,7 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { tmpdir } from "node:os";
 import { basename } from "node:path";
+import { assertLosslessPromptManifest } from "./prompt.ts";
 import {
   isTier,
   maxTier,
@@ -37,6 +38,25 @@ function isStringArray(val: unknown, maxItems = 32, maxLen = 400): val is string
 
 function escapePlainText(raw: string): string {
   return raw.replace(/[\r\n\t]+/g, " ").replace(/[<>]/g, "").trim().slice(0, 280);
+}
+
+/**
+ * Terminate an isolated `detached: true` subprocess and its entire POSIX process group (`-pid`),
+ * preventing shell-wrapper descendants from surviving a timeout or stdout-cap kill.
+ */
+export function killDetachedProcessTree(child: ChildProcess): void {
+  if (child.pid !== undefined && child.pid > 0) {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      // Process group already exited or unsupported platform; fall back to direct child kill.
+    }
+  }
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    // Already exited.
+  }
 }
 
 /**
@@ -151,7 +171,8 @@ export function parseJudgeVerdict(raw: string | JudgeVerdict, maxRawBytes = 65_5
 }
 
 /**
- * Validate a serialized RatchetVerdict handed from the isolated judge job to the authoritative publisher.
+ * Validate a serialized RatchetVerdict handed from the isolated judge job (or verified cache)
+ * to the authoritative publisher, enforcing candidate/policy envelope fields and aggregate status consistency.
  */
 export function parseRatchetVerdict(raw: string): RatchetVerdict {
   const obj: unknown = JSON.parse(raw);
@@ -162,6 +183,7 @@ export function parseRatchetVerdict(raw: string): RatchetVerdict {
   if (
     rec.status !== "evaluated" &&
     rec.status !== "skipped_already_high" &&
+    rec.status !== "awaiting_dispatch" &&
     rec.status !== "failed_closed"
   ) {
     throw new Error("Invalid RatchetVerdict status");
@@ -172,8 +194,14 @@ export function parseRatchetVerdict(raw: string): RatchetVerdict {
   if (rec.status === "skipped_already_high" && rec.llmTier !== null) {
     throw new Error("skipped_already_high must have null llmTier");
   }
-  if (rec.status !== "skipped_already_high" && !isTier(rec.llmTier)) {
-    throw new Error("Evaluated or failed_closed RatchetVerdict must have a valid Tier");
+  if (rec.status === "awaiting_dispatch" && rec.llmTier !== null) {
+    throw new Error("awaiting_dispatch must have null llmTier");
+  }
+  if (rec.status === "failed_closed" && rec.llmTier !== "high") {
+    throw new Error("failed_closed RatchetVerdict must have llmTier === 'high'");
+  }
+  if (rec.status === "evaluated" && !isTier(rec.llmTier)) {
+    throw new Error("evaluated RatchetVerdict must have a valid Tier");
   }
   if (typeof rec.testBloat !== "boolean") {
     throw new Error("Invalid RatchetVerdict testBloat");
@@ -186,6 +214,26 @@ export function parseRatchetVerdict(raw: string): RatchetVerdict {
   ) {
     throw new Error("Invalid array in RatchetVerdict");
   }
+  if (
+    typeof rec.baseSha !== "string" ||
+    rec.baseSha.length === 0 ||
+    typeof rec.headSha !== "string" ||
+    rec.headSha.length === 0 ||
+    typeof rec.mergeCommitSha !== "string" ||
+    rec.mergeCommitSha.length === 0 ||
+    typeof rec.policyDigest !== "string" ||
+    rec.policyDigest.length === 0 ||
+    !isTier(rec.baseTier)
+  ) {
+    throw new Error("RatchetVerdict missing candidate/policy envelope fields");
+  }
+  if (rec.status === "skipped_already_high" && rec.baseTier !== "high") {
+    throw new Error("skipped_already_high invalid when baseTier !== 'high'");
+  }
+  if ((rec.status === "evaluated" || rec.status === "awaiting_dispatch") && rec.baseTier === "high") {
+    throw new Error(`${rec.status} invalid when baseTier === 'high'`);
+  }
+
   return {
     status: rec.status,
     llmTier: rec.llmTier,
@@ -194,6 +242,11 @@ export function parseRatchetVerdict(raw: string): RatchetVerdict {
     testBloat: rec.testBloat,
     humanChecks: rec.humanChecks,
     reasons: rec.reasons,
+    baseSha: rec.baseSha,
+    headSha: rec.headSha,
+    mergeCommitSha: rec.mergeCommitSha,
+    policyDigest: rec.policyDigest,
+    baseTier: rec.baseTier,
   };
 }
 
@@ -224,8 +277,8 @@ async function runWithAbortTimeout<T>(
 
 /**
  * Create a stdin JSON -> stdout JSON judge from a trusted base-policy command,
- * running in `tmpdir()` with strict runtime timeout (`SIGKILL`), outer `AbortSignal` cancellation,
- * stdout byte bounds, and runner-bound identity (`stdio-command/<cmd>` unless explicitly configured).
+ * running in `tmpdir()` as a process-group leader (`detached: true`) so timeout/abort kills
+ * the entire process tree (`-pid`), with stdout byte bounds and runner-bound identity.
  */
 export function createCommandJudge(
   command: string,
@@ -248,6 +301,7 @@ export function createCommandJudge(
       const child = spawn(command, args, {
         cwd: spawnCwd,
         env: meta?.env ?? process.env,
+        detached: true,
         stdio: ["pipe", "pipe", "pipe"],
       });
       let settled = false;
@@ -266,11 +320,7 @@ export function createCommandJudge(
         clearTimeout(timer);
         options?.signal?.removeEventListener("abort", onAbort);
         if (err) {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // already exited
-          }
+          killDetachedProcessTree(child);
           reject(err);
         } else {
           resolve(result ?? "");
@@ -293,9 +343,7 @@ export function createCommandJudge(
         if (stderr.length <= 32_000) stderr += chunk.toString("utf8");
       });
       child.on("error", (err) => finish(err));
-      child.stdin.on("error", () => {
-        // Ignore EPIPE if child exits early; close handler reports non-zero exit or empty stdout.
-      });
+      child.stdin.on("error", () => {});
       child.on("close", (code, signalName) => {
         if (signalName) {
           finish(new Error(`Judge command killed by ${signalName}`));
@@ -339,7 +387,6 @@ function unwrapJudge(entry: AnyJudge): {
       runner: entry.run,
     };
   }
-  // Anonymous bare JudgeRunner functions never get to self-assert a trusted provider identity!
   return {
     boundProvider: "custom-runner",
     boundModel: "unverified",
@@ -348,10 +395,10 @@ function unwrapJudge(entry: AnyJudge): {
 }
 
 /**
- * Stateless Monotone Ratchet: runs 1..N isolated judges sequentially when baseTier < High, binds
- * runner-configured provider/model provenance (never trusting self-reported model identity), propagates
- * AbortSignal cancellation on timeout, enforces rule-ID grounding on conventions, raises tier on mock/test
- * bloat, and fails closed to High on any error, timeout, or schema violation.
+ * Stateless Monotone Ratchet: runs 1..N isolated judges sequentially when baseTier < High, verifies
+ * lossless diff completeness before calling any judge, binds runner-configured provider/model provenance
+ * and candidate/policy envelope, propagates process-group AbortSignal cancellation on timeout, enforces
+ * rule-ID grounding on conventions, and fails closed to High on any error, timeout, or schema violation.
  */
 export async function evaluateRatchet(options: {
   input: JudgeInput;
@@ -360,6 +407,13 @@ export async function evaluateRatchet(options: {
   timeoutMs?: number;
 }): Promise<RatchetVerdict> {
   const { input, policy, judges, timeoutMs = 20_000 } = options;
+  const envelope = {
+    baseSha: input.manifest.baseSha,
+    headSha: input.manifest.headSha,
+    mergeCommitSha: input.manifest.mergeCommitSha,
+    policyDigest: input.policyDigest,
+    baseTier: input.baseTier,
+  };
 
   if (input.baseTier === "high") {
     return {
@@ -370,6 +424,7 @@ export async function evaluateRatchet(options: {
       testBloat: false,
       humanChecks: [],
       reasons: [],
+      ...envelope,
     };
   }
 
@@ -382,6 +437,23 @@ export async function evaluateRatchet(options: {
       testBloat: false,
       humanChecks: [],
       reasons: ["RATCHET_NO_JUDGES_CONFIGURED"],
+      ...envelope,
+    };
+  }
+
+  try {
+    assertLosslessPromptManifest(input.manifest);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      status: "failed_closed",
+      llmTier: "high",
+      modelsRun: [],
+      citedConventionIds: [],
+      testBloat: false,
+      humanChecks: [],
+      reasons: [`RATCHET_FAIL_CLOSED:${msg.slice(0, 120)}`],
+      ...envelope,
     };
   }
 
@@ -402,12 +474,10 @@ export async function evaluateRatchet(options: {
         timeoutMs
       );
       const parsed = parseJudgeVerdict(rawOut);
-      // Runner-bound provenance ALWAYS overrides any self-reported provider/model string in model output!
       const provider = escapePlainText(boundProvider);
       const model = escapePlainText(boundModel);
       modelsRun.push(`${provider}/${model}`);
 
-      // Rule-ID grounding: drop any convention ID not defined in policy/conventions.md.
       let anchoredConvTier: Tier = "low";
       const modelValidIds: string[] = [];
       for (const id of parsed.citedConventionIds) {
@@ -448,5 +518,6 @@ export async function evaluateRatchet(options: {
     testBloat: anyBloat,
     humanChecks: Array.from(humanChecks).sort(),
     reasons: Array.from(reasons).sort(),
+    ...envelope,
   };
 }

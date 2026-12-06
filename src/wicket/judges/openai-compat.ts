@@ -41,6 +41,7 @@ export function createOpenAiCompatJudge(options?: {
       headers,
       body: JSON.stringify({
         model,
+        max_tokens: 1024,
         temperature: 0,
         response_format: { type: "json_object" },
         messages: [

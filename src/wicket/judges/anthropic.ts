@@ -152,7 +152,7 @@ export function createAnthropicJudge(options?: {
       signal: runOptions?.signal,
       headers: {
         "content-type": "application/json",
-        "anthropic-version": "2023-06-01",
+        "anthropic-version": process.env.ANTHROPIC_API_VERSION ?? "2026-10-21",
         ...authHeaders,
       },
       body: JSON.stringify({

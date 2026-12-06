@@ -27,18 +27,17 @@ import type {
   ChecksEvidence,
   ConfiguredJudge,
   HumanApproval,
-  PriorAttempt,
   RatchetVerdict,
 } from "./types.ts";
 
 /**
  * Parse comma-separated model specs strictly from trusted built-in adapter providers
  * (rejects arbitrary PR-supplied shell/command paths; binds provider/model provenance in the runner):
+ *   - "anthropic[:model]"         -> Anthropic Messages API (WIF OIDC Bearer or ANTHROPIC_API_KEY, default `claude-sonnet-5-5`)
+ *   - "deepseek[:model]"          -> DeepSeek API (`DEEPSEEK_API_KEY`, default `deepseek-chat`)
+ *   - "openai[:model]"            -> OpenAI-compatible Chat Completions (`OPENAI_API_KEY`, default `gpt-6.1-terra`)
  *   - "claude-cli[:model]"        -> Local Claude Code CLI (`claude -p`, existing login, zero tools, tmpdir)
  *   - "pi-cli[:model]"            -> Local `pi` CLI (`pi -p`, existing login, zero tools, tmpdir)
- *   - "deepseek[:model]"          -> DeepSeek API (`DEEPSEEK_API_KEY`, default `deepseek-chat`)
- *   - "anthropic[:model]"         -> Anthropic Messages API (`ANTHROPIC_API_KEY`, default `claude-sonnet-5-5`)
- *   - "openai[:model]"            -> OpenAI-compatible Chat Completions (`OPENAI_API_KEY`, default `gpt-6.1-terra`)
  *   - "ollama[:model]"            -> Local Ollama (`http://localhost:11434/v1`)
  *   - "offline" (or "local")      -> Deterministic offline heuristic (`wicket-offline/heuristic-v1`)
  */
@@ -153,6 +152,7 @@ async function main(): Promise<void> {
       "judge-result": { type: "string" },
       "publish-github-check": { type: "boolean", default: false },
       "github-repo": { type: "string", default: process.env.GITHUB_REPOSITORY ?? "" },
+      "github-run-id": { type: "string", default: process.env.GITHUB_RUN_ID ?? "" },
       "summary-file": { type: "string" },
       format: { type: "string", default: "json" },
     },
@@ -208,18 +208,21 @@ async function main(): Promise<void> {
   const floor = evaluateFloor(manifest, guard, policy);
   const workflowUntouched = isChecksWorkflowUntouched(manifest);
 
-  // Subcommand 1: `policy` (trusted base-branch guard + floor summary for CI job outputs)
+  const envelope = {
+    baseSha: manifest.baseSha,
+    headSha: manifest.headSha,
+    mergeCommitSha: manifest.mergeCommitSha,
+    policyDigest: policy.policyDigest,
+    baseTier: floor.baseTier,
+  };
+
   if (subcommand === "policy") {
     process.stdout.write(
       JSON.stringify(
         {
-          baseSha: manifest.baseSha,
-          headSha: manifest.headSha,
-          mergeCommitSha: manifest.mergeCommitSha,
-          policyDigest: policy.policyDigest,
+          ...envelope,
           guardTier: guard.guardTier,
           floorTier: floor.floorTier,
-          baseTier: floor.baseTier,
           workflowUntouched,
           isSameRepo: githubPrMeta?.isSameRepo ?? true,
         },
@@ -230,7 +233,6 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Subcommand 2: `judge` (isolated Ratchet evaluation, outputs serialized RatchetVerdict JSON)
   if (subcommand === "judge") {
     const slice = buildContextSlice(manifest, policy);
     const judges = resolveConfiguredJudges(values.models);
@@ -251,7 +253,6 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Resolve ChecksEvidence truthfully (never defaulting unexecuted checks to "success"!).
   let checks: ChecksEvidence;
   let reviews: HumanApproval[] = [];
   let priorAttempts: StoredAttemptRecord[] = [];
@@ -262,11 +263,14 @@ async function main(): Promise<void> {
       workflowShaTrusted: workflowUntouched,
       conclusion,
       testedSha: manifest.mergeCommitSha,
+      testedBaseSha: manifest.baseSha,
+      testedHeadSha: manifest.headSha,
     };
   } else if (githubPrMeta && values.checks === undefined) {
     const token = process.env.GITHUB_TOKEN ?? "";
     checks = await fetchGitHubChecksEvidence({
       repo: values["github-repo"],
+      baseSha: manifest.baseSha,
       headSha: manifest.headSha,
       expectedMergeSha: manifest.mergeCommitSha,
       workflowUntouched,
@@ -291,16 +295,15 @@ async function main(): Promise<void> {
       rawConclusion === "skipped"
         ? rawConclusion
         : "missing";
-    // Require explicit --trusted-workflow AND workflowUntouched AND matching --tested-sha for CLI-supplied checks!
     checks = {
       workflowShaTrusted: Boolean(values["trusted-workflow"]) && workflowUntouched,
       conclusion,
       testedSha: values["tested-sha"] ?? "",
+      testedBaseSha: manifest.baseSha,
+      testedHeadSha: manifest.headSha,
     };
   }
 
-  // Resolve RatchetVerdict: in `publish`, consume pre-evaluated `--ratchet-b64` from the isolated judge job
-  // (failing closed to High if judge failed/skipped when baseTier < high, NEVER substituting offline!).
   let preEvaluatedRatchet: RatchetVerdict | undefined;
   let judges: ConfiguredJudge[] = [];
 
@@ -314,27 +317,27 @@ async function main(): Promise<void> {
         testBloat: false,
         humanChecks: [],
         reasons: [],
+        ...envelope,
       };
     } else if (values["judge-result"] === "skipped" && !values["ratchet-b64"]) {
-      // Keyless automatic run (`workflow_run` or `pull_request_review`): reuse an already-evaluated
-      // verdict ONLY if one was previously recorded for this exact (baseSha, headSha, policyDigest);
-      // otherwise hold closed (`RATCHET_AWAITING_AUTHORIZED_DISPATCH`) with zero paid model calls!
       const cached = priorAttempts.find(
         (p) =>
           p.baseSha === manifest.baseSha &&
           p.headSha === manifest.headSha &&
+          p.mergeCommitSha === manifest.mergeCommitSha &&
           p.policyDigest === policy.policyDigest &&
           p.ratchetVerdict?.status === "evaluated"
       )?.ratchetVerdict;
 
       preEvaluatedRatchet = cached ?? {
-        status: "failed_closed",
-        llmTier: "high",
+        status: "awaiting_dispatch",
+        llmTier: null,
         modelsRun: [],
         citedConventionIds: [],
         testBloat: false,
         humanChecks: [],
         reasons: ["RATCHET_AWAITING_AUTHORIZED_DISPATCH"],
+        ...envelope,
       };
     } else if (
       (values["judge-result"] !== undefined && values["judge-result"] !== "success") ||
@@ -348,6 +351,7 @@ async function main(): Promise<void> {
         testBloat: false,
         humanChecks: [],
         reasons: [`RATCHET_FAIL_CLOSED:judge_job_${values["judge-result"] ?? "missing_output"}`],
+        ...envelope,
       };
     } else {
       try {
@@ -363,6 +367,7 @@ async function main(): Promise<void> {
           testBloat: false,
           humanChecks: [],
           reasons: [`RATCHET_FAIL_CLOSED:${msg.slice(0, 120)}`],
+          ...envelope,
         };
       }
     }
@@ -389,6 +394,7 @@ async function main(): Promise<void> {
     await publishGitHubClearanceCheck({
       repo: values["github-repo"],
       headSha: manifest.headSha,
+      runId: values["github-run-id"] || undefined,
       receipt,
       evaluatedRatchet: preEvaluatedRatchet,
       token,
@@ -405,8 +411,6 @@ async function main(): Promise<void> {
     process.stdout.write(JSON.stringify(receipt, null, 2) + "\n");
   }
 
-  // Authoritative subcommands (`check`, `enforce`, `publish`) ALWAYS exit non-zero unless clearanceConclusion == "success"!
-  // Only `preview` / `route` is a non-blocking dry-run inspection command.
   if (
     subcommand !== "preview" &&
     subcommand !== "route" &&

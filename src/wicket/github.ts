@@ -14,6 +14,9 @@ import {
 
 const RECEIPT_MARKER_PREFIX = "<!-- wicket-prior-attempt:";
 const RECEIPT_MARKER_SUFFIX = "-->";
+const CHECKS_JOB_ATTESTATION_RX = /^wicket-checks \(([0-9a-f]{40}):([0-9a-f]{40}):([0-9a-f]{40})\)$/;
+const GATE_EXTERNAL_ID_RX = /^wicket-gate:(\d+)$/;
+const MAX_PAGINATION_PAGES = 20;
 
 /**
  * Returns `true` iff the candidate diff did NOT touch `.github/workflows/**`.
@@ -35,6 +38,7 @@ export function isChecksWorkflowUntouched(manifest: DiffManifest): boolean {
 }
 
 export interface StoredAttemptRecord extends PriorAttempt {
+  mergeCommitSha?: string;
   ratchetVerdict?: RatchetVerdict;
 }
 
@@ -43,11 +47,16 @@ export function embedPriorAttemptMarker(
   receipt: ClearanceReceipt,
   evaluatedRatchet?: RatchetVerdict
 ): string {
+  // Never store a synthetic High tier from an unpaid `awaiting_dispatch` hold, or it would poison the paid retry!
+  const persistedLlmTier =
+    receipt.ratchetStatus === "awaiting_dispatch" ? null : receipt.effectiveLlmTier;
+
   const record: StoredAttemptRecord = {
     baseSha: receipt.baseSha,
     headSha: receipt.headSha,
+    mergeCommitSha: receipt.mergeCommitSha,
     policyDigest: receipt.policyDigest,
-    llmTier: receipt.effectiveLlmTier,
+    llmTier: persistedLlmTier,
     ...(evaluatedRatchet && evaluatedRatchet.status === "evaluated"
       ? { ratchetVerdict: evaluatedRatchet }
       : {}),
@@ -76,7 +85,16 @@ export function extractPriorAttemptsFromSummaries(
         let ratchetVerdict: RatchetVerdict | undefined;
         if (parsed.ratchetVerdict && typeof parsed.ratchetVerdict === "object") {
           try {
-            ratchetVerdict = parseRatchetVerdict(JSON.stringify(parsed.ratchetVerdict));
+            const candidateVerdict = parseRatchetVerdict(JSON.stringify(parsed.ratchetVerdict));
+            if (
+              candidateVerdict.baseSha === parsed.baseSha &&
+              candidateVerdict.headSha === parsed.headSha &&
+              candidateVerdict.policyDigest === parsed.policyDigest &&
+              (typeof parsed.mergeCommitSha !== "string" ||
+                candidateVerdict.mergeCommitSha === parsed.mergeCommitSha)
+            ) {
+              ratchetVerdict = candidateVerdict;
+            }
           } catch {
             ratchetVerdict = undefined;
           }
@@ -84,6 +102,9 @@ export function extractPriorAttemptsFromSummaries(
         out.push({
           baseSha: parsed.baseSha,
           headSha: parsed.headSha,
+          ...(typeof parsed.mergeCommitSha === "string"
+            ? { mergeCommitSha: parsed.mergeCommitSha }
+            : {}),
           policyDigest: parsed.policyDigest,
           llmTier: parsed.llmTier,
           ...(ratchetVerdict ? { ratchetVerdict } : {}),
@@ -96,12 +117,21 @@ export function extractPriorAttemptsFromSummaries(
   return out;
 }
 
-async function githubRequestJson<T>(options: {
+function parseNextLinkHeader(linkHeader: string | null): string | null {
+  if (!linkHeader) return null;
+  for (const part of linkHeader.split(",")) {
+    const m = /<([^>]+)>\s*;\s*rel="next"/i.exec(part);
+    if (m?.[1]) return m[1];
+  }
+  return null;
+}
+
+async function githubRequestWithHeaders<T>(options: {
   url: string;
   token: string;
   method?: "GET" | "POST";
   body?: unknown;
-}): Promise<T> {
+}): Promise<{ data: T; link: string | null }> {
   const res = await fetch(options.url, {
     method: options.method ?? "GET",
     headers: {
@@ -116,8 +146,40 @@ async function githubRequestJson<T>(options: {
     await res.body?.cancel().catch(() => {});
     throw new Error(`GitHub API ${options.method ?? "GET"} ${options.url} failed: HTTP ${res.status}`);
   }
+  const link = res.headers.get("link");
   const text = await readBoundedResponseText(res, 512_000);
-  return JSON.parse(text) as T;
+  return { data: JSON.parse(text) as T, link };
+}
+
+async function githubFetchPaginatedItems<T>(options: {
+  initialUrl: string;
+  token: string;
+  extract: (pageData: unknown) => readonly T[];
+  maxPages?: number;
+}): Promise<T[]> {
+  const maxPages = options.maxPages ?? MAX_PAGINATION_PAGES;
+  const collected: T[] = [];
+  let nextUrl: string | null = options.initialUrl;
+  let pagesRead = 0;
+
+  while (nextUrl !== null) {
+    if (pagesRead >= maxPages) {
+      throw new Error(
+        `GitHub API pagination exceeded ${maxPages} pages on ${options.initialUrl}; refusing incomplete security history`
+      );
+    }
+    const { data, link } = await githubRequestWithHeaders<unknown>({
+      url: nextUrl,
+      token: options.token,
+    });
+    pagesRead += 1;
+    for (const item of options.extract(data)) {
+      collected.push(item);
+    }
+    nextUrl = parseNextLinkHeader(link);
+  }
+
+  return collected;
 }
 
 export interface GitHubPullRequestMetadata {
@@ -138,7 +200,7 @@ export async function fetchGitHubPullRequest(options: {
   token: string;
 }): Promise<GitHubPullRequestMetadata> {
   const apiBase = (options.apiBase ?? "https://api.github.com").replace(/\/+$/, "");
-  const data = await githubRequestJson<{
+  const { data } = await githubRequestWithHeaders<{
     number: number;
     title?: string;
     body?: string | null;
@@ -171,56 +233,118 @@ export async function fetchGitHubPullRequest(options: {
   };
 }
 
+/**
+ * Establish actual tested merge/base/head evidence from the `wicket-checks.yml` workflow run's
+ * attested job (`wicket-checks (<mergeSha>:<baseSha>:<headSha>)`). Never substitutes `expectedMergeSha`!
+ */
 export async function fetchGitHubChecksEvidence(options: {
   apiBase?: string;
   repo: string;
+  baseSha?: string;
   headSha: string;
-  expectedMergeSha: string;
+  expectedMergeSha?: string;
   workflowUntouched: boolean;
   token: string;
 }): Promise<ChecksEvidence> {
   const apiBase = (options.apiBase ?? "https://api.github.com").replace(/\/+$/, "");
-  const runs = await githubRequestJson<{
-    workflow_runs?: Array<{
-      path?: string;
-      head_sha?: string;
-      status?: string;
-      conclusion?: string | null;
-    }>;
+  const runs = await githubFetchPaginatedItems<{
+    id?: number;
+    path?: string;
+    event?: string;
+    head_sha?: string;
+    status?: string;
+    conclusion?: string | null;
   }>({
-    url: `${apiBase}/repos/${options.repo}/actions/runs?head_sha=${encodeURIComponent(options.headSha)}&per_page=50`,
+    initialUrl: `${apiBase}/repos/${options.repo}/actions/runs?head_sha=${encodeURIComponent(options.headSha)}&per_page=50`,
     token: options.token,
+    extract: (d) =>
+      ((d as { workflow_runs?: unknown[] }).workflow_runs ?? []) as Array<{
+        id?: number;
+        path?: string;
+        event?: string;
+        head_sha?: string;
+        status?: string;
+        conclusion?: string | null;
+      }>,
   });
 
-  // Inspect the newest run for wicket-checks.yml on headSha; if still queued/in_progress, treat as missing
-  // rather than falling back to an older completed attempt!
-  const matching = (runs.workflow_runs ?? []).find(
+  const matching = runs.find(
     (r) =>
       r.path === ".github/workflows/wicket-checks.yml" &&
-      r.head_sha === options.headSha
+      r.head_sha === options.headSha &&
+      (r.event === undefined || r.event === "pull_request")
   );
 
-  if (!matching || matching.status !== "completed") {
+  if (!matching || matching.status !== "completed" || typeof matching.id !== "number") {
     return {
-      workflowShaTrusted: options.workflowUntouched,
+      workflowShaTrusted: false,
       conclusion: "missing",
-      testedSha: options.expectedMergeSha,
+      testedSha: "",
     };
   }
 
-  const conclusion: ChecksEvidence["conclusion"] =
-    matching.conclusion === "success"
-      ? "success"
-      : matching.conclusion === "cancelled"
-        ? "cancelled"
-        : matching.conclusion === "skipped"
-          ? "skipped"
-          : "failure";
+  const jobs = await githubFetchPaginatedItems<{
+    name?: string;
+    status?: string;
+    conclusion?: string | null;
+  }>({
+    initialUrl: `${apiBase}/repos/${options.repo}/actions/runs/${matching.id}/jobs?per_page=100`,
+    token: options.token,
+    extract: (d) =>
+      ((d as { jobs?: unknown[] }).jobs ?? []) as Array<{
+        name?: string;
+        status?: string;
+        conclusion?: string | null;
+      }>,
+  });
+
+  let attestedJob:
+    | {
+        conclusion: string | null | undefined;
+        testedMergeSha: string;
+        testedBaseSha: string;
+        testedHeadSha: string;
+      }
+    | undefined;
+
+  for (const j of jobs) {
+    if (j.status !== "completed" || typeof j.name !== "string") continue;
+    const m = CHECKS_JOB_ATTESTATION_RX.exec(j.name);
+    if (m?.[1] && m[2] && m[3]) {
+      attestedJob = {
+        conclusion: j.conclusion,
+        testedMergeSha: m[1],
+        testedBaseSha: m[2],
+        testedHeadSha: m[3],
+      };
+      break;
+    }
+  }
+
+  if (!attestedJob) {
+    return {
+      workflowShaTrusted: false,
+      conclusion: "missing",
+      testedSha: "",
+    };
+  }
+
+  const runSucceeded =
+    matching.conclusion === "success" && attestedJob.conclusion === "success";
+  const conclusion: ChecksEvidence["conclusion"] = runSucceeded
+    ? "success"
+    : matching.conclusion === "cancelled" || attestedJob.conclusion === "cancelled"
+      ? "cancelled"
+      : matching.conclusion === "skipped" || attestedJob.conclusion === "skipped"
+        ? "skipped"
+        : "failure";
 
   return {
     workflowShaTrusted: options.workflowUntouched,
     conclusion,
-    testedSha: options.expectedMergeSha,
+    testedSha: attestedJob.testedMergeSha,
+    testedBaseSha: attestedJob.testedBaseSha,
+    testedHeadSha: attestedJob.testedHeadSha,
   };
 }
 
@@ -235,16 +359,23 @@ export async function fetchGitHubReviewsAndPriors(options: {
 }): Promise<{ reviews: HumanApproval[]; priorAttempts: StoredAttemptRecord[] }> {
   const apiBase = (options.apiBase ?? "https://api.github.com").replace(/\/+$/, "");
   const codeownersSet = new Set(Object.values(options.policy.codeownersPools).flat());
+  const peersSet = new Set<string>(codeownersSet);
+  for (const dom of Object.values(options.policy.domains)) {
+    for (const p of dom.peers) peersSet.add(p);
+    for (const fb of dom.fallback) peersSet.add(fb);
+  }
 
-  const rawReviews = await githubRequestJson<
-    Array<{
-      user?: { login?: string; type?: string };
-      commit_id?: string;
-      state?: string;
-    }>
-  >({
-    url: `${apiBase}/repos/${options.repo}/pulls/${options.prNumber}/reviews?per_page=100`,
+  const rawReviews = await githubFetchPaginatedItems<{
+    user?: { login?: string; type?: string };
+    commit_id?: string;
+    state?: string;
+  }>({
+    initialUrl: `${apiBase}/repos/${options.repo}/pulls/${options.prNumber}/reviews?per_page=100`,
     token: options.token,
+    extract: (d) =>
+      Array.isArray(d)
+        ? (d as Array<{ user?: { login?: string; type?: string }; commit_id?: string; state?: string }>)
+        : [],
   });
 
   const reviews: HumanApproval[] = [];
@@ -260,31 +391,75 @@ export async function fetchGitHubReviewsAndPriors(options: {
     ) {
       continue;
     }
+    const isCodeowner = codeownersSet.has(login);
+    const isPeer = peersSet.has(login);
     reviews.push({
       reviewer: login,
       headSha: r.commit_id,
       state,
       isBot: r.user?.type !== "User",
       isAuthor: login === options.authorLogin,
-      isCodeowner: codeownersSet.has(login),
+      isPeer,
+      isCodeowner,
     });
   }
 
-  const checkRuns = await githubRequestJson<{
-    check_runs?: Array<{ name?: string; output?: { summary?: string | null } }>;
+  const checkRuns = await githubFetchPaginatedItems<{
+    name?: string;
+    external_id?: string | null;
+    app?: { slug?: string; id?: number };
+    output?: { summary?: string | null };
   }>({
-    url: `${apiBase}/repos/${options.repo}/commits/${encodeURIComponent(options.headSha)}/check-runs?check_name=wicket%2Fclearance&per_page=50`,
+    initialUrl: `${apiBase}/repos/${options.repo}/commits/${encodeURIComponent(options.headSha)}/check-runs?check_name=wicket%2Fclearance&per_page=100`,
     token: options.token,
+    extract: (d) =>
+      ((d as { check_runs?: unknown[] }).check_runs ?? []) as Array<{
+        name?: string;
+        external_id?: string | null;
+        app?: { slug?: string; id?: number };
+        output?: { summary?: string | null };
+      }>,
   });
 
-  const summaries = (checkRuns.check_runs ?? [])
-    .filter((cr) => cr.name === "wicket/clearance")
-    .map((cr) => cr.output?.summary ?? "")
-    .filter(Boolean);
+  // Verify issuer authenticity: ONLY accept check-runs created by GitHub Actions (`app.slug === "github-actions"`)
+  // carrying a `wicket-gate:<runId>` external_id whose workflow run path is `.github/workflows/wicket-gate.yml` on `main`!
+  const verifiedRunIds = new Map<string, boolean>();
+  const trustedSummaries: string[] = [];
+
+  for (const cr of checkRuns) {
+    if (cr.name !== "wicket/clearance") continue;
+    if (cr.app?.slug !== "github-actions") continue;
+    const extMatch = GATE_EXTERNAL_ID_RX.exec(cr.external_id ?? "");
+    if (!extMatch?.[1]) continue;
+    const runId = extMatch[1];
+
+    let isTrustedGateRun = verifiedRunIds.get(runId);
+    if (isTrustedGateRun === undefined) {
+      try {
+        const { data: runInfo } = await githubRequestWithHeaders<{
+          path?: string;
+          head_branch?: string;
+        }>({
+          url: `${apiBase}/repos/${options.repo}/actions/runs/${runId}`,
+          token: options.token,
+        });
+        isTrustedGateRun =
+          runInfo.path === ".github/workflows/wicket-gate.yml" &&
+          runInfo.head_branch === "main";
+      } catch {
+        isTrustedGateRun = false;
+      }
+      verifiedRunIds.set(runId, isTrustedGateRun);
+    }
+
+    if (isTrustedGateRun && cr.output?.summary) {
+      trustedSummaries.push(cr.output.summary);
+    }
+  }
 
   return {
     reviews,
-    priorAttempts: extractPriorAttemptsFromSummaries(summaries),
+    priorAttempts: extractPriorAttemptsFromSummaries(trustedSummaries),
   };
 }
 
@@ -292,6 +467,7 @@ export async function publishGitHubClearanceCheck(options: {
   apiBase?: string;
   repo: string;
   headSha: string;
+  runId?: string;
   receipt: ClearanceReceipt;
   evaluatedRatchet?: RatchetVerdict;
   token: string;
@@ -299,14 +475,16 @@ export async function publishGitHubClearanceCheck(options: {
   const apiBase = (options.apiBase ?? "https://api.github.com").replace(/\/+$/, "");
   const md = formatMarkdownReceipt(options.receipt);
   const summaryWithMarker = embedPriorAttemptMarker(md, options.receipt, options.evaluatedRatchet);
+  const runId = options.runId ?? process.env.GITHUB_RUN_ID ?? "";
 
-  await githubRequestJson({
+  await githubRequestWithHeaders({
     url: `${apiBase}/repos/${options.repo}/check-runs`,
     method: "POST",
     token: options.token,
     body: {
       name: "wicket/clearance",
       head_sha: options.headSha,
+      ...(runId ? { external_id: `wicket-gate:${runId}` } : {}),
       status: "completed",
       conclusion: options.receipt.clearanceConclusion,
       output: {

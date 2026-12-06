@@ -188,21 +188,35 @@ export interface ConfiguredJudge {
 
 export type AnyJudge = JudgeRunner | ConfiguredJudge;
 
+export type RatchetStatus =
+  | "evaluated"
+  | "skipped_already_high"
+  | "awaiting_dispatch"
+  | "failed_closed";
+
 export interface RatchetVerdict {
-  status: "evaluated" | "skipped_already_high" | "failed_closed";
+  status: RatchetStatus;
   llmTier: Tier | null;
   modelsRun: string[];
   citedConventionIds: string[];
   testBloat: boolean;
   humanChecks: string[];
   reasons: string[];
+  /** Candidate and policy envelope binding this verdict to a single immutable evaluation context. */
+  baseSha?: string;
+  headSha?: string;
+  mergeCommitSha?: string;
+  policyDigest?: string;
+  baseTier?: Tier;
 }
 
 export interface ChecksEvidence {
   workflowShaTrusted: boolean;
   conclusion: "success" | "failure" | "cancelled" | "skipped" | "missing";
-  /** Optional immutable merge candidate SHA that the checks job actually executed. */
+  /** Actual merge commit SHA observed on the completed checks job (never copied blindly from expected). */
   testedSha?: string;
+  testedBaseSha?: string;
+  testedHeadSha?: string;
 }
 
 export interface PriorAttempt {
@@ -218,6 +232,7 @@ export interface HumanApproval {
   state: "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED" | "COMMENTED";
   isBot?: boolean;
   isAuthor?: boolean;
+  isPeer?: boolean;
   isCodeowner?: boolean;
 }
 
@@ -232,7 +247,7 @@ export interface ClearanceReceipt {
   guardTier: Tier;
   floorTier: Tier;
   baseTier: Tier;
-  ratchetStatus: "evaluated" | "skipped_already_high" | "failed_closed";
+  ratchetStatus: RatchetStatus;
   currentLlmTier: Tier | null;
   effectiveLlmTier: Tier | null;
   finalTier: Tier;
