@@ -19,3 +19,16 @@ export function exportTenantInvoicesCsv(
     .map((row) => `${row.id},${formatUsd(row.totalCents)}`);
   return [header, ...lines].join("\n");
 }
+
+export function exportTenantRollupCsv(
+  session: SessionContext | null,
+  tenantId: string,
+  rows: readonly InvoiceRow[]
+): string {
+  requireTenantScope(session, tenantId);
+  const totalCents = rows.reduce((sum, row) => sum + row.totalCents, 0);
+  return [
+    "tenant_id,invoice_count,total_usd",
+    `${tenantId},${rows.length},${formatUsd(totalCents)}`,
+  ].join("\n");
+}
