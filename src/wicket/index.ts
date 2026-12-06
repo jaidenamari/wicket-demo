@@ -7,3 +7,4 @@ export * from "./floor.ts";
 export * from "./slicer.ts";
 export * from "./ratchet.ts";
 export * from "./router.ts";
+export * from "./faults.ts";
