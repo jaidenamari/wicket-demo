@@ -1,0 +1,14 @@
+name: wicket-review
+
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions: {}
+
+jobs:
+  review-event:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify Wicket gate of review change
+        run: echo "Review event (${{ github.event.action }}) on PR #${{ github.event.pull_request.number }}"

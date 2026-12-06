@@ -1488,7 +1488,7 @@ describe("Trust-Boundary & Engine Regressions", () => {
     // 3. Check-run titles, declared vs computed formatting, and Bot-only sticky PR comment upsert
     assert.match(formatCheckRunTitle(lowReceipt), /^Show — Fast-lane cleared \(declared=low -> final=low\)$/);
     assert.match(formatCheckRunTitle(holdReceipt), /^Hold — Awaiting owner-authorized model run/);
-    assert.match(formatMarkdownReceipt(highReceipt), /`declared=low`.*`final=high`/);
+    assert.match(formatMarkdownReceipt(highReceipt), /\*\*Risk:\*\* `high`.*declared `low`/);
 
     const ownerClearedFailedClosed = await routeCandidate({
       manifest: { ...baseCssManifest, authorTier: "low" },

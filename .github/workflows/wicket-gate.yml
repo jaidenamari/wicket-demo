@@ -6,7 +6,7 @@ name: wicket-gate
 #   below AND the Anthropic WIF rule explicitly enforce `ref == 'refs/heads/main'` + `workflow_ref` on `main`.
 on:
   workflow_run:
-    workflows: ["wicket-checks"]
+    workflows: ["wicket-checks", "wicket-review"]
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -35,7 +35,7 @@ jobs:
   policy:
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request')
+      (github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'pull_request_review'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -71,7 +71,7 @@ jobs:
           PR_NUM="${DISPATCH_PR_NUMBER:-$EVENT_PR_NUMBER}"
           if [ -z "$PR_NUM" ] && [ -n "$EVENT_HEAD_SHA" ]; then
             PR_NUM=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" \
-              --jq ".[] | select(.head.sha == \"${EVENT_HEAD_SHA}\") | .number" | head -n 1)
+              --jq ".[] | select(.head.sha == \"${EVENT_HEAD_SHA}\" or .merge_commit_sha == \"${EVENT_HEAD_SHA}\") | .number" | head -n 1)
           fi
           if [ -z "$PR_NUM" ]; then
             echo "No open pull request associated with event; skipping."

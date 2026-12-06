@@ -585,6 +585,13 @@ export async function publishGitHubClearanceCheck(options: {
   const summaryWithMarker = `${md}\n\n${RECEIPT_MARKER_PREFIX}${rawJson}${RECEIPT_MARKER_SUFFIX}`;
   const runId = options.runId ?? process.env.GITHUB_RUN_ID ?? "";
 
+  const ghConclusion =
+    options.receipt.clearanceConclusion === "success"
+      ? "success"
+      : options.receipt.checksAccepted
+        ? "action_required"
+        : "failure";
+
   await githubRequestWithHeaders({
     url: `${apiBase}/repos/${options.repo}/check-runs`,
     method: "POST",
@@ -594,7 +601,7 @@ export async function publishGitHubClearanceCheck(options: {
       head_sha: options.headSha,
       ...(runId ? { external_id: `wicket-gate:${runId}` } : {}),
       status: "completed",
-      conclusion: options.receipt.clearanceConclusion,
+      conclusion: ghConclusion,
       output: {
         title: formatCheckRunTitle(options.receipt),
         summary: summaryWithMarker,
