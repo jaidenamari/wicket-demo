@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -11,6 +11,7 @@ import {
   fetchGitHubReviewsAndPriors,
   isChecksWorkflowUntouched,
   publishGitHubClearanceCheck,
+  serializePriorAttemptRecord,
   type StoredAttemptRecord,
 } from "./github.ts";
 import { evaluateGuard } from "./guard.ts";
@@ -53,7 +54,7 @@ export function resolveConfiguredJudges(specString: string): ConfiguredJudge[] {
     }
     if (spec.startsWith("claude-cli")) {
       const [, rawModel] = spec.split(":", 2);
-      return createClaudeCliJudge({ model: rawModel || "claude-sonnet-5-5" });
+      return createClaudeCliJudge({ model: rawModel || "claude-opus-5-5" });
     }
     if (spec.startsWith("pi-cli")) {
       const [, rawModel] = spec.split(":", 2);
@@ -71,7 +72,7 @@ export function resolveConfiguredJudges(specString: string): ConfiguredJudge[] {
     }
     if (spec.startsWith("anthropic")) {
       const [, rawModel] = spec.split(":", 2);
-      const model = rawModel || process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5";
+      const model = rawModel || process.env.ANTHROPIC_MODEL || "claude-opus-5-5";
       return createAnthropicJudge({ model });
     }
     if (spec.startsWith("openai")) {
@@ -153,6 +154,7 @@ async function main(): Promise<void> {
       "publish-github-check": { type: "boolean", default: false },
       "github-repo": { type: "string", default: process.env.GITHUB_REPOSITORY ?? "" },
       "github-run-id": { type: "string", default: process.env.GITHUB_RUN_ID ?? "" },
+      "marker-digest-file": { type: "string" },
       "summary-file": { type: "string" },
       format: { type: "string", default: "json" },
     },
@@ -385,6 +387,11 @@ async function main(): Promise<void> {
     priorAttempts,
     reviews,
   });
+
+  const { markerDigest } = serializePriorAttemptRecord(receipt, preEvaluatedRatchet);
+  if (values["marker-digest-file"]) {
+    writeFileSync(values["marker-digest-file"], markerDigest, "utf8");
+  }
 
   if (values["publish-github-check"]) {
     const token = process.env.GITHUB_TOKEN ?? "";

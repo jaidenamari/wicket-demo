@@ -1,6 +1,6 @@
 {
   "codeownersPools": {
-    "@wicket-demo/core-maintainers": ["alice", "bob"],
+    "@wicket-demo/core-maintainers": ["alice", "bob", "jaidenamari"],
     "@wicket-demo/billing-owners": ["alice", "carol"],
     "@wicket-demo/security-owners": ["bob", "dave"],
     "@wicket-demo/data-owners": ["carol", "dave"],

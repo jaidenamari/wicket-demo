@@ -5,8 +5,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import {
+  buildContextSlice,
   buildJudgeSystemPrompt,
   buildJudgeUserPayload,
+  computeMarkerDigest,
   createAnthropicJudge,
   createCommandJudge,
   createHeuristicDemoJudge,
@@ -14,10 +16,13 @@ import {
   embedPriorAttemptMarker,
   evaluateRatchet,
   extractPriorAttemptsFromSummaries,
+  extractRawMarkerPayload,
   fetchGitHubChecksEvidence,
   fetchGitHubReviewsAndPriors,
   hasValidHumanApproval,
   loadPolicyFromDir,
+  parseUnifiedDiff,
+  resolveVerifiedMergeCandidate,
   routeCandidate,
   type ChecksEvidence,
   type ClearanceReceipt,
@@ -294,6 +299,8 @@ describe("Trust-Boundary & Engine Regressions", () => {
       execFileSync("git", args, { cwd: cloneDir, encoding: "utf8" }).trim();
     git("config", "user.name", "Test User");
     git("config", "user.email", "test@example.invalid");
+    // Ensure a local `main` branch exists even when cloned from a detached GitHub Actions checkout!
+    git("checkout", "--quiet", "-B", "main");
 
     const baseSha = git("rev-parse", "HEAD");
 
@@ -808,6 +815,310 @@ describe("Trust-Boundary & Engine Regressions", () => {
       assert.equal(calls[2]!.headers["x-api-key"], undefined);
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("enforces domain-scoped High owners, attested run-owned cache digests, inherited sticky High across unpaid refreshes, fail-closed 503 history lookups, context-preserving diff hunks, and deterministic synthetic merge SHAs", async (t) => {
+    const originalFetch = globalThis.fetch;
+    t.after(() => {
+      globalThis.fetch = originalFetch;
+    });
+
+    const bSha = "1".repeat(40);
+    const hSha = "2".repeat(40);
+    const mSha = "3".repeat(40);
+    const checksOk: ChecksEvidence = {
+      workflowShaTrusted: true,
+      conclusion: "success",
+      testedSha: mSha,
+      testedBaseSha: bSha,
+      testedHeadSha: hSha,
+    };
+
+    // 1. Wrong-domain owner (`dave` from security-owners) CANNOT clear a High `billing` PR!
+    const billingManifest: DiffManifest = {
+      ...baseCssManifest,
+      files: [
+        {
+          oldPath: "src/app/billing/charge.ts",
+          newPath: "src/app/billing/charge.ts",
+          status: "modified",
+          oldMode: "100644",
+          newMode: "100644",
+          addedLines: ["export const amount = 1;"],
+          removedLines: [],
+          addedCount: 1,
+          removedCount: 0,
+        },
+      ],
+    };
+    const daveOnBilling = await routeCandidate({
+      manifest: billingManifest,
+      policy,
+      checks: checksOk,
+      judges: [],
+      reviews: [{ reviewer: "dave", headSha: hSha, state: "APPROVED", isPeer: true, isCodeowner: true }],
+    });
+    assert.equal(daveOnBilling.finalTier, "high");
+    assert.ok(!daveOnBilling.reviewerPool.includes("dave"));
+    assert.equal(daveOnBilling.clearanceConclusion, "failure");
+
+    const carolOnBilling = await routeCandidate({
+      manifest: billingManifest,
+      policy,
+      checks: checksOk,
+      judges: [],
+      reviews: [{ reviewer: "carol", headSha: hSha, state: "APPROVED", isPeer: true, isCodeowner: true }],
+    });
+    assert.equal(carolOnBilling.clearanceConclusion, "success");
+
+    // 2. Borrowed `external_id: wicket-gate:101` without matching `wicket-attest (<sha256>)` job in run 101 is rejected!
+    const evalLow: RatchetVerdict = {
+      status: "evaluated",
+      llmTier: "low",
+      modelsRun: ["anthropic/claude-opus-5-5"],
+      citedConventionIds: [],
+      testBloat: false,
+      humanChecks: [],
+      reasons: [],
+      baseSha: bSha,
+      headSha: hSha,
+      mergeCommitSha: mSha,
+      policyDigest: policy.policyDigest,
+      baseTier: "low",
+    };
+    const lowReceipt = await routeCandidate({
+      manifest: baseCssManifest,
+      policy,
+      checks: checksOk,
+      judges: [],
+      ratchetVerdict: evalLow,
+    });
+    const forgedSummary = embedPriorAttemptMarker("", lowReceipt, evalLow);
+    const checkRunUrls: string[] = [];
+
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("/reviews?")) return Response.json([]);
+      if (u.includes("/check-runs?")) {
+        checkRunUrls.push(u);
+        return Response.json({
+          check_runs: [
+            {
+              id: 777,
+              name: "wicket/clearance",
+              app: { slug: "github-actions", id: 15368 },
+              external_id: "wicket-gate:101",
+              check_suite: { id: 999999 },
+              output: { summary: forgedSummary },
+            },
+          ],
+        });
+      }
+      if (u.endsWith("/actions/runs/101")) {
+        return Response.json({
+          id: 101,
+          path: ".github/workflows/wicket-gate.yml",
+          head_branch: "main",
+          check_suite_id: 111111,
+        });
+      }
+      if (u.includes("/actions/runs/101/jobs?")) {
+        return Response.json({
+          jobs: [{ name: "wicket-attest (00000000000000000000000000000000)", status: "completed", conclusion: "success" }],
+        });
+      }
+      throw new Error(`Unexpected URL ${u}`);
+    };
+
+    const borrowed = await fetchGitHubReviewsAndPriors({
+      apiBase: "https://fixture.invalid",
+      repo: "o/r",
+      prNumber: 1,
+      headSha: hSha,
+      authorLogin: "author",
+      policy,
+      token: "t",
+    });
+    assert.equal(borrowed.priorAttempts.length, 0, "Borrowed external_id without matching run-owned attest digest must fail");
+    assert.ok(checkRunUrls.every((u) => u.includes("filter=all")));
+
+    // Whereas when run 101 genuinely attested the exact marker SHA-256, the cached verdict IS accepted:
+    const realRaw = extractRawMarkerPayload(forgedSummary)!;
+    const realDigest = computeMarkerDigest(realRaw);
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("/reviews?")) return Response.json([]);
+      if (u.includes("/check-runs?")) {
+        return Response.json({
+          check_runs: [
+            {
+              id: 778,
+              name: "wicket/clearance",
+              app: { slug: "github-actions", id: 15368 },
+              external_id: "wicket-gate:101",
+              output: { summary: forgedSummary },
+            },
+          ],
+        });
+      }
+      if (u.endsWith("/actions/runs/101")) {
+        return Response.json({ id: 101, path: ".github/workflows/wicket-gate.yml", head_branch: "main" });
+      }
+      if (u.includes("/actions/runs/101/jobs?")) {
+        return Response.json({
+          jobs: [{ name: `wicket-attest (${realDigest})`, status: "completed", conclusion: "success" }],
+        });
+      }
+      throw new Error(`Unexpected URL ${u}`);
+    };
+    const genuine = await fetchGitHubReviewsAndPriors({
+      apiBase: "https://fixture.invalid",
+      repo: "o/r",
+      prNumber: 1,
+      headSha: hSha,
+      authorLogin: "author",
+      policy,
+      token: "t",
+    });
+    assert.equal(genuine.priorAttempts.length, 1);
+
+    // 3. Unpaid refresh after a real High preserves inherited High in its persisted marker!
+    const failedHigh: RatchetVerdict = {
+      ...evalLow,
+      status: "failed_closed",
+      llmTier: "high",
+      reasons: ["RATCHET_FAIL_CLOSED:timeout"],
+    };
+    const highReceipt = await routeCandidate({
+      manifest: baseCssManifest,
+      policy,
+      checks: checksOk,
+      judges: [],
+      ratchetVerdict: failedHigh,
+    });
+    const priorHigh = extractPriorAttemptsFromSummaries([embedPriorAttemptMarker("", highReceipt, failedHigh)])[0]!;
+    const unpaidRefresh = await routeCandidate({
+      manifest: baseCssManifest,
+      policy,
+      checks: checksOk,
+      judges: [],
+      ratchetVerdict: { ...evalLow, status: "awaiting_dispatch", llmTier: null },
+      priorAttempts: [priorHigh],
+    });
+    assert.equal(unpaidRefresh.effectiveLlmTier, "high");
+    const savedRefresh = extractPriorAttemptsFromSummaries([embedPriorAttemptMarker("", unpaidRefresh)])[0]!;
+    assert.equal(savedRefresh.llmTier, "high");
+    const retryAfterRefresh = await routeCandidate({
+      manifest: baseCssManifest,
+      policy,
+      checks: checksOk,
+      judges: [],
+      ratchetVerdict: evalLow,
+      priorAttempts: [savedRefresh],
+    });
+    assert.equal(retryAfterRefresh.finalTier, "high");
+    assert.equal(retryAfterRefresh.clearanceConclusion, "failure");
+
+    // 4. Provenance lookup 503 throws rather than silently dropping prior High risk history
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("/reviews?")) return Response.json([]);
+      if (u.includes("/check-runs?")) {
+        return Response.json({
+          check_runs: [
+            {
+              app: { slug: "github-actions" },
+              external_id: "wicket-gate:101",
+              output: { summary: embedPriorAttemptMarker("", highReceipt, failedHigh) },
+            },
+          ],
+        });
+      }
+      if (u.endsWith("/actions/runs/101")) return new Response("unavailable", { status: 503 });
+      throw new Error(`Unexpected URL ${u}`);
+    };
+    await assert.rejects(async () => {
+      await fetchGitHubReviewsAndPriors({
+        apiBase: "https://fixture.invalid",
+        repo: "o/r",
+        prNumber: 1,
+        headSha: hSha,
+        authorLogin: "author",
+        policy,
+        token: "t",
+      });
+    }, /HTTP 503/);
+
+    // 5 & 6. Diff hunks preserve surrounding function context, and synthetic merge SHAs are timestamp-invariant
+    const scratch = mkdtempSync(join(tmpdir(), "wicket-hunk-merge-"));
+    t.after(() => rmSync(scratch, { recursive: true, force: true }));
+    const g = (...args: string[]) => execFileSync("git", args, { cwd: scratch, encoding: "utf8" }).trim();
+    g("init", "-q");
+    g("config", "user.name", "Fixture");
+    g("config", "user.email", "fixture@invalid");
+
+    const fileContent =
+      "export function canReadTenant() {\n  return false;\n}\n" +
+      "\n".repeat(30) +
+      "export function showPreview() {\n  return false;\n}\n";
+    writeFileSync(join(scratch, "export-preview.ts"), fileContent);
+    g("add", ".");
+    g("commit", "-qm", "base");
+    const anc = g("rev-parse", "HEAD");
+
+    writeFileSync(join(scratch, "export-preview.ts"), fileContent.replace("return false", "return true"));
+    const patchA = g("diff", "--", "export-preview.ts");
+    writeFileSync(
+      join(scratch, "export-preview.ts"),
+      fileContent.replace("export function showPreview() {\n  return false", "export function showPreview() {\n  return true")
+    );
+    const patchB = g("diff", "--", "export-preview.ts");
+
+    const mkPayload = (patch: string) => {
+      const m: DiffManifest = { baseSha: bSha, headSha: hSha, mergeCommitSha: mSha, files: parseUnifiedDiff(patch) };
+      return buildJudgeUserPayload({
+        manifest: m,
+        policyDigest: policy.policyDigest,
+        baseTier: "medium",
+        slice: buildContextSlice(m, policy),
+        allowedConventionIds: [],
+        conventions: policy.conventions,
+        testObligations: policy.testObligations,
+      });
+    };
+    const payA = mkPayload(patchA);
+    const payB = mkPayload(patchB);
+    assert.notEqual(payA, payB);
+    assert.ok(payA.includes("canReadTenant"));
+    assert.ok(payB.includes("showPreview"));
+
+    writeFileSync(join(scratch, "export-preview.ts"), fileContent);
+    g("checkout", "-qb", "cand");
+    writeFileSync(join(scratch, "cand.txt"), "c");
+    g("add", ".");
+    g("commit", "-qm", "cand");
+    const cHead = g("rev-parse", "HEAD");
+
+    g("checkout", "-qb", "base-adv", anc);
+    writeFileSync(join(scratch, "base.txt"), "b");
+    g("add", ".");
+    g("commit", "-qm", "base-adv");
+    const cBase = g("rev-parse", "HEAD");
+
+    const prevAuthorDate = process.env.GIT_AUTHOR_DATE;
+    const prevCommitterDate = process.env.GIT_COMMITTER_DATE;
+    try {
+      process.env.GIT_AUTHOR_DATE = process.env.GIT_COMMITTER_DATE = "2026-01-01T00:00:00Z";
+      const merge1 = resolveVerifiedMergeCandidate({ repoDir: scratch, baseSha: cBase, headSha: cHead });
+      process.env.GIT_AUTHOR_DATE = process.env.GIT_COMMITTER_DATE = "2026-01-01T00:00:09Z";
+      const merge2 = resolveVerifiedMergeCandidate({ repoDir: scratch, baseSha: cBase, headSha: cHead });
+      assert.equal(merge1.mergeCommitSha, merge2.mergeCommitSha);
+    } finally {
+      if (prevAuthorDate === undefined) delete process.env.GIT_AUTHOR_DATE;
+      else process.env.GIT_AUTHOR_DATE = prevAuthorDate;
+      if (prevCommitterDate === undefined) delete process.env.GIT_COMMITTER_DATE;
+      else process.env.GIT_COMMITTER_DATE = prevCommitterDate;
     }
   });
 });

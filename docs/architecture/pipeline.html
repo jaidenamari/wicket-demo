@@ -105,10 +105,11 @@ body { margin: 0; color: var(--text); font: 13px/1 Cozette, ui-monospace, monosp
 .a { --ink: var(--a); } .b { --ink: var(--b); } .c { --ink: var(--c); }
 a.open { color: var(--ink, var(--a)); text-decoration: none; border-bottom: 1px solid currentColor; }
 </style>
-<!-- SOURCES, read 6 Dec 2026 from main 84d4bfc:
+<!-- SOURCES, read 6 Dec 2026 from main 932864f:
      .github/workflows/wicket-checks.yml; .github/workflows/wicket-gate.yml (triggers workflow_run and workflow_dispatch,
-     jobs policy, judge, publish and their if: conditions); src/wicket/cli.ts (publish holds at High when the judge was
-     skipped and no verdict is recorded for the same base, head and policy); guard.ts, floor.ts, router.ts, github.ts; policy/*.
+     jobs policy, judge, publish and their if: conditions, dispatch only from refs/heads/main); src/wicket/cli.ts (publish
+     holds the check closed, awaiting_dispatch, when the judge was skipped and no verified verdict is recorded for the same
+     base, head and policy); guard.ts, floor.ts, router.ts (approvals only from configured peers and owners), github.ts; policy/*.
      Branch protection is a repository setting the README asks the owner to make, not code. -->
 <div class="plate">
   <div class="spine up">Sheet 01 // Wicket // pipeline</div>
@@ -264,15 +265,15 @@ a.open { color: var(--ink, var(--a)); text-decoration: none; border-bottom: 1px 
         <li>01&nbsp; base tier = max(label, guard, floor)</li>
         <li>02&nbsp; a label can raise the tier, never lower it</li>
         <li>03&nbsp; a model can raise the tier, never lower it</li>
-        <li>04&nbsp; only a run the owner starts calls a model</li>
+        <li>04&nbsp; only an owner's run from main calls a model</li>
         <li>05&nbsp; forks and High PRs never call a model</li>
-        <li>06&nbsp; no verdict yet for this commit: held High</li>
+        <li>06&nbsp; no verdict yet: held until the owner runs it</li>
         <li>07&nbsp; model error or timeout counts as High</li>
-        <li>08&nbsp; approvals of an older commit don't count</li>
+        <li>08&nbsp; only listed reviewers, on this commit, count</li>
         <li>09&nbsp; an open "changes requested" blocks Ask</li>
       </ul>
     </section>
-    <footer><span>drawn from main 84d4bfc</span><span>6 Dec 2026</span></footer>
+    <footer><span>drawn from main 932864f</span><span>6 Dec 2026</span></footer>
   </aside>
 </div>
 </html>

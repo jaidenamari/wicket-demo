@@ -130,7 +130,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUM: ${{ needs.policy.outputs.pr_number }}
           EXPECTED_HEAD_SHA: ${{ needs.policy.outputs.head_sha }}
-          WICKET_MODELS: ${{ vars.WICKET_MODELS || 'anthropic:claude-sonnet-5-5' }}
+          WICKET_MODELS: ${{ vars.WICKET_MODELS || 'anthropic:claude-opus-5-5' }}
           ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
           ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
           ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
@@ -153,6 +153,8 @@ jobs:
       pull-requests: read
       actions: read
       checks: write
+    outputs:
+      marker_sha256: ${{ steps.pub.outputs.marker_sha256 }}
     steps:
       - name: Checkout trusted default branch
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -167,6 +169,7 @@ jobs:
       - name: Install trusted gate dependencies
         run: npm ci --ignore-scripts
       - name: Publish authoritative wicket/clearance check & enforce exit status
+        id: pub
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -177,10 +180,32 @@ jobs:
           RATCHET_B64: ${{ needs.judge.outputs.ratchet_b64 }}
         run: |
           git fetch --no-tags origin "refs/pull/${PR_NUM}/head" "refs/pull/${PR_NUM}/merge" || git fetch --no-tags origin "refs/pull/${PR_NUM}/head"
+          DIGEST_FILE=$(mktemp)
+          set +e
           node src/wicket/cli.ts publish \
             --pr "$PR_NUM" \
             --expected-head-sha "$EXPECTED_HEAD_SHA" \
             --judge-result "$JUDGE_RESULT" \
             --ratchet-b64 "$RATCHET_B64" \
             --publish-github-check \
+            --marker-digest-file "$DIGEST_FILE" \
             --summary-file "$GITHUB_STEP_SUMMARY"
+          EXIT_CODE=$?
+          set -e
+          if [ -s "$DIGEST_FILE" ]; then
+            echo "marker_sha256=$(cat "$DIGEST_FILE")" >> "$GITHUB_OUTPUT"
+          fi
+          rm -f "$DIGEST_FILE"
+          exit "$EXIT_CODE"
+
+  # Job 4: Record an unforgeable run-owned job attestation (`wicket-attest (<sha256>)`) for the published marker,
+  # so another Actions workflow cannot borrow this run's `external_id` to inject a forged cached verdict.
+  attest:
+    needs: [publish]
+    if: always() && needs.publish.outputs.marker_sha256 != ''
+    name: wicket-attest (${{ needs.publish.outputs.marker_sha256 }})
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Attest marker digest on trusted gate run
+        run: echo "Attested marker ${{ needs.publish.outputs.marker_sha256 }}"

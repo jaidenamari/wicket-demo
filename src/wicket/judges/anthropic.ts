@@ -97,7 +97,7 @@ export function createAnthropicJudge(options?: {
 }): JudgeRunner & ConfiguredJudge {
   const apiKey = options?.apiKey ?? process.env.ANTHROPIC_API_KEY ?? "";
   const staticBearer = options?.authToken ?? process.env.ANTHROPIC_AUTH_TOKEN ?? "";
-  const model = options?.model ?? process.env.ANTHROPIC_MODEL ?? "claude-sonnet-5-5";
+  const model = options?.model ?? process.env.ANTHROPIC_MODEL ?? "claude-opus-5-5";
   const baseUrl = (options?.baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com").replace(
     /\/+$/,
     ""

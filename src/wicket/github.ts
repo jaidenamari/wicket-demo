@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { matchGlob, normalizeRepoPath } from "./glob.ts";
 import { parseRatchetVerdict, readBoundedResponseText } from "./ratchet.ts";
 import { formatMarkdownReceipt } from "./receipt.ts";
@@ -15,8 +16,13 @@ import {
 const RECEIPT_MARKER_PREFIX = "<!-- wicket-prior-attempt:";
 const RECEIPT_MARKER_SUFFIX = "-->";
 const CHECKS_JOB_ATTESTATION_RX = /^wicket-checks \(([0-9a-f]{40}):([0-9a-f]{40}):([0-9a-f]{40})\)$/;
+const GATE_ATTEST_JOB_RX = /^wicket-attest \(([0-9a-f]{32})\)$/;
 const GATE_EXTERNAL_ID_RX = /^wicket-gate:(\d+)$/;
 const MAX_PAGINATION_PAGES = 20;
+
+export function computeMarkerDigest(rawRecordJson: string): string {
+  return createHash("sha256").update(rawRecordJson, "utf8").digest("hex").slice(0, 32);
+}
 
 /**
  * Returns `true` iff the candidate diff did NOT touch `.github/workflows/**`.
@@ -42,26 +48,41 @@ export interface StoredAttemptRecord extends PriorAttempt {
   ratchetVerdict?: RatchetVerdict;
 }
 
-export function embedPriorAttemptMarker(
-  markdown: string,
+export function serializePriorAttemptRecord(
   receipt: ClearanceReceipt,
   evaluatedRatchet?: RatchetVerdict
-): string {
-  // Never store a synthetic High tier from an unpaid `awaiting_dispatch` hold, or it would poison the paid retry!
-  const persistedLlmTier =
-    receipt.ratchetStatus === "awaiting_dispatch" ? null : receipt.effectiveLlmTier;
-
+): { rawJson: string; markerDigest: string } {
+  // Preserve `receipt.effectiveLlmTier`: on an initial unpaid hold (`priorAttempts: []`) it is `null`,
+  // while on an unpaid refresh that inherited a prior `high` it remains `"high"` so inherited escalations survive!
   const record: StoredAttemptRecord = {
     baseSha: receipt.baseSha,
     headSha: receipt.headSha,
     mergeCommitSha: receipt.mergeCommitSha,
     policyDigest: receipt.policyDigest,
-    llmTier: persistedLlmTier,
+    llmTier: receipt.effectiveLlmTier,
     ...(evaluatedRatchet && evaluatedRatchet.status === "evaluated"
       ? { ratchetVerdict: evaluatedRatchet }
       : {}),
   };
-  return `${markdown}\n\n${RECEIPT_MARKER_PREFIX}${JSON.stringify(record)}${RECEIPT_MARKER_SUFFIX}`;
+  const rawJson = JSON.stringify(record);
+  return { rawJson, markerDigest: computeMarkerDigest(rawJson) };
+}
+
+export function embedPriorAttemptMarker(
+  markdown: string,
+  receipt: ClearanceReceipt,
+  evaluatedRatchet?: RatchetVerdict
+): string {
+  const { rawJson } = serializePriorAttemptRecord(receipt, evaluatedRatchet);
+  return `${markdown}\n\n${RECEIPT_MARKER_PREFIX}${rawJson}${RECEIPT_MARKER_SUFFIX}`;
+}
+
+export function extractRawMarkerPayload(summary: string): string | null {
+  const start = summary.indexOf(RECEIPT_MARKER_PREFIX);
+  if (start === -1) return null;
+  const end = summary.indexOf(RECEIPT_MARKER_SUFFIX, start + RECEIPT_MARKER_PREFIX.length);
+  if (end === -1) return null;
+  return summary.slice(start + RECEIPT_MARKER_PREFIX.length, end).trim();
 }
 
 export function extractPriorAttemptsFromSummaries(
@@ -69,11 +90,8 @@ export function extractPriorAttemptsFromSummaries(
 ): StoredAttemptRecord[] {
   const out: StoredAttemptRecord[] = [];
   for (const summary of summaries) {
-    const start = summary.indexOf(RECEIPT_MARKER_PREFIX);
-    if (start === -1) continue;
-    const end = summary.indexOf(RECEIPT_MARKER_SUFFIX, start + RECEIPT_MARKER_PREFIX.length);
-    if (end === -1) continue;
-    const raw = summary.slice(start + RECEIPT_MARKER_PREFIX.length, end).trim();
+    const raw = extractRawMarkerPayload(summary);
+    if (!raw) continue;
     try {
       const parsed = JSON.parse(raw) as Record<string, unknown>;
       if (
@@ -348,6 +366,15 @@ export async function fetchGitHubChecksEvidence(options: {
   };
 }
 
+/**
+ * Retrieve complete chronological PR reviews and verified prior `wicket/clearance` records (`filter=all`).
+ * - Any HTTP/network outage during provenance lookup (`503`, `500`, etc.) throws rather than silently dropping
+ *   prior High history!
+ * - Check-run records are accepted ONLY when `app.slug === "github-actions"`, the referenced `wicket-gate:<runId>`
+ *   is `.github/workflows/wicket-gate.yml` on `main`, AND `runId`'s own `/jobs` contains `wicket-attest (<sha256>)`
+ *   matching the exact SHA-256 digest of that check-run's marker payload (preventing another Actions workflow
+ *   from borrowing a real `wicket-gate:<runId>` `external_id`!).
+ */
 export async function fetchGitHubReviewsAndPriors(options: {
   apiBase?: string;
   repo: string;
@@ -410,7 +437,7 @@ export async function fetchGitHubReviewsAndPriors(options: {
     app?: { slug?: string; id?: number };
     output?: { summary?: string | null };
   }>({
-    initialUrl: `${apiBase}/repos/${options.repo}/commits/${encodeURIComponent(options.headSha)}/check-runs?check_name=wicket%2Fclearance&per_page=100`,
+    initialUrl: `${apiBase}/repos/${options.repo}/commits/${encodeURIComponent(options.headSha)}/check-runs?check_name=wicket%2Fclearance&filter=all&per_page=100`,
     token: options.token,
     extract: (d) =>
       ((d as { check_runs?: unknown[] }).check_runs ?? []) as Array<{
@@ -421,39 +448,65 @@ export async function fetchGitHubReviewsAndPriors(options: {
       }>,
   });
 
-  // Verify issuer authenticity: ONLY accept check-runs created by GitHub Actions (`app.slug === "github-actions"`)
-  // carrying a `wicket-gate:<runId>` external_id whose workflow run path is `.github/workflows/wicket-gate.yml` on `main`!
-  const verifiedRunIds = new Map<string, boolean>();
+  const attestedDigestsByRunId = new Map<string, ReadonlySet<string> | null>();
   const trustedSummaries: string[] = [];
 
   for (const cr of checkRuns) {
-    if (cr.name !== "wicket/clearance") continue;
+    if (cr.name !== "wicket/clearance" && cr.name !== undefined) continue;
     if (cr.app?.slug !== "github-actions") continue;
     const extMatch = GATE_EXTERNAL_ID_RX.exec(cr.external_id ?? "");
     if (!extMatch?.[1]) continue;
-    const runId = extMatch[1];
+    const summary = cr.output?.summary ?? "";
+    const rawMarker = extractRawMarkerPayload(summary);
+    if (!rawMarker) continue;
 
-    let isTrustedGateRun = verifiedRunIds.get(runId);
-    if (isTrustedGateRun === undefined) {
-      try {
-        const { data: runInfo } = await githubRequestWithHeaders<{
-          path?: string;
-          head_branch?: string;
+    const runId = extMatch[1];
+    let runDigests = attestedDigestsByRunId.get(runId);
+    if (runDigests === undefined) {
+      // Do NOT catch HTTP/network errors here: indeterminate provenance lookup (e.g. 503) MUST fail closed!
+      const { data: runInfo } = await githubRequestWithHeaders<{
+        path?: string;
+        head_branch?: string;
+      }>({
+        url: `${apiBase}/repos/${options.repo}/actions/runs/${runId}`,
+        token: options.token,
+      });
+
+      if (
+        runInfo.path !== ".github/workflows/wicket-gate.yml" ||
+        runInfo.head_branch !== "main"
+      ) {
+        runDigests = null;
+      } else {
+        const jobs = await githubFetchPaginatedItems<{
+          name?: string;
+          status?: string;
+          conclusion?: string | null;
         }>({
-          url: `${apiBase}/repos/${options.repo}/actions/runs/${runId}`,
+          initialUrl: `${apiBase}/repos/${options.repo}/actions/runs/${runId}/jobs?per_page=100`,
           token: options.token,
+          extract: (d) =>
+            ((d as { jobs?: unknown[] }).jobs ?? []) as Array<{
+              name?: string;
+              status?: string;
+              conclusion?: string | null;
+            }>,
         });
-        isTrustedGateRun =
-          runInfo.path === ".github/workflows/wicket-gate.yml" &&
-          runInfo.head_branch === "main";
-      } catch {
-        isTrustedGateRun = false;
+        const digests = new Set<string>();
+        for (const j of jobs) {
+          if (j.status !== "completed" || j.conclusion !== "success" || typeof j.name !== "string") {
+            continue;
+          }
+          const m = GATE_ATTEST_JOB_RX.exec(j.name);
+          if (m?.[1]) digests.add(m[1]);
+        }
+        runDigests = digests;
       }
-      verifiedRunIds.set(runId, isTrustedGateRun);
+      attestedDigestsByRunId.set(runId, runDigests);
     }
 
-    if (isTrustedGateRun && cr.output?.summary) {
-      trustedSummaries.push(cr.output.summary);
+    if (runDigests !== null && runDigests.has(computeMarkerDigest(rawMarker))) {
+      trustedSummaries.push(summary);
     }
   }
 
@@ -471,10 +524,14 @@ export async function publishGitHubClearanceCheck(options: {
   receipt: ClearanceReceipt;
   evaluatedRatchet?: RatchetVerdict;
   token: string;
-}): Promise<void> {
+}): Promise<{ markerDigest: string }> {
   const apiBase = (options.apiBase ?? "https://api.github.com").replace(/\/+$/, "");
   const md = formatMarkdownReceipt(options.receipt);
-  const summaryWithMarker = embedPriorAttemptMarker(md, options.receipt, options.evaluatedRatchet);
+  const { rawJson, markerDigest } = serializePriorAttemptRecord(
+    options.receipt,
+    options.evaluatedRatchet
+  );
+  const summaryWithMarker = `${md}\n\n${RECEIPT_MARKER_PREFIX}${rawJson}${RECEIPT_MARKER_SUFFIX}`;
   const runId = options.runId ?? process.env.GITHUB_RUN_ID ?? "";
 
   await githubRequestWithHeaders({
@@ -493,4 +550,6 @@ export async function publishGitHubClearanceCheck(options: {
       },
     },
   });
+
+  return { markerDigest };
 }

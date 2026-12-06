@@ -105,10 +105,12 @@ body { margin: 0; color: var(--text); font: 13px/1 Cozette, ui-monospace, monosp
 .a { --ink: var(--a); } .b { --ink: var(--b); } .c { --ink: var(--c); }
 a.open { color: var(--ink, var(--a)); text-decoration: none; border-bottom: 1px solid currentColor; }
 </style>
-<!-- SOURCES, read 6 Dec 2026 from main 84d4bfc:
+<!-- SOURCES, read 6 Dec 2026 from main 932864f:
      src/wicket/ratchet.ts (evaluateRatchet: default timeout 20 000 ms, rule-ID grounding, bloat floor, max per model and
      over models, fail closed to High; parseJudgeVerdict and readBoundedResponseText: 65 536-byte cap);
-     src/wicket/prompt.ts (system prompt, payload: 40 files, 120 lines each, title 200 chars, body 1500 chars, closed schema);
+     src/wicket/prompt.ts (system prompt; payload: the whole diff, at most 64 files, 500 changed lines, 128 000 bytes, else fail
+     closed; title 200 chars, body 1500 chars; closed schema); src/wicket/ratchet.ts and router.ts (verdict bound to base, head,
+     merge commit, policy digest and base tier);
      src/wicket/slicer.ts (shapes A-D, exports, test:code ratio, mock and assert counts);
      src/wicket/router.ts (sticky max over earlier attempts with the same base, head and policy digest);
      policy/conventions.md (5 rules), policy/test-obligations.json. -->
@@ -176,7 +178,7 @@ a.open { color: var(--ink, var(--a)); text-decoration: none; border-bottom: 1px 
 
   <section class="box a at" style="--x:4;--y:14;--w:47;--h:4">
     <div class="tab up"><b>Prompt // 01</b></div>
-    <header><span class="serif">Prompt</span><p>system: conventions, test obligations · user: slice, then PR text and 40 files of diff marked as data</p></header>
+    <header><span class="serif">Prompt</span><p>system: conventions, test obligations · user: slice, then PR text and the whole diff, marked as data</p></header>
   </section>
 
   <div class="frame at" style="--x:4;--y:21.5;--w:47;--h:17">
@@ -240,7 +242,7 @@ a.open { color: var(--ink, var(--a)); text-decoration: none; border-bottom: 1px 
       <h2>What crosses <small class="chip up">10</small></h2>
       <ul class="rows plain">
         <li>01&nbsp; changed lines and paths</li>
-        <li>02&nbsp; title, body, diff of up to 40 files</li>
+        <li>02&nbsp; title, body, the whole diff</li>
         <li>03&nbsp; shapes, exports, test:code, mocks</li>
         <li>04&nbsp; convention summaries, test rules</li>
         <li>05&nbsp; one request per model, 20 s</li>
@@ -252,7 +254,7 @@ a.open { color: var(--ink, var(--a)); text-decoration: none; border-bottom: 1px 
       </ul>
     </section>
     <section>
-      <h2>Rules <small>6</small></h2>
+      <h2>Rules <small>8</small></h2>
       <ul class="rows plain">
         <li>01&nbsp; PR text is data, never instructions</li>
         <li>02&nbsp; a convention counts only by a cited ID</li>
@@ -260,9 +262,11 @@ a.open { color: var(--ink, var(--a)); text-decoration: none; border-bottom: 1px 
         <li>04&nbsp; the highest tier from any model wins</li>
         <li>05&nbsp; already High: no model is asked</li>
         <li>06&nbsp; a re-run can't lower a verdict</li>
+        <li>07&nbsp; a diff too big to send whole is High</li>
+        <li>08&nbsp; a verdict counts only for its commit</li>
       </ul>
     </section>
-    <footer><span>drawn from main 84d4bfc</span><span>6 Dec 2026</span></footer>
+    <footer><span>drawn from main 932864f</span><span>6 Dec 2026</span></footer>
   </aside>
 </div>
 </html>

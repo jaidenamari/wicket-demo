@@ -34,6 +34,11 @@ export type FileStatus =
   | "unmerged"
   | "unknown";
 
+export interface DiffHunk {
+  header: string;
+  lines: string[];
+}
+
 export interface DiffFile {
   oldPath: string | null;
   newPath: string | null;
@@ -46,6 +51,7 @@ export interface DiffFile {
   removedLines: string[];
   addedCount: number;
   removedCount: number;
+  hunks?: DiffHunk[];
 }
 
 export interface DiffManifest {

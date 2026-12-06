@@ -18,32 +18,73 @@ import {
   type Tier,
 } from "./types.ts";
 
-function resolveReviewerPool(manifest: DiffManifest, finalTier: Tier, policy: PolicySet): string[] {
+/**
+ * Compute per-domain / per-surface required approval pools for a candidate diff:
+ * - For `low`: returns `[]` (no human review required).
+ * - For `medium`: each touched domain in `policy.domains` requires an approval from its configured peer
+ *   pool (`peers`, plus `fallback` when `< 2`); control-plane or unlisted paths require `core-maintainers`.
+ * - For `high`: each touched domain requires an approval from an owner of THAT domain (`(peers ∪ fallback) ∩ allCodeowners ∪ coreMaintainers`),
+ *   so an owner of an unrelated domain (e.g. `auth`-only `dave` on a `billing` PR) cannot clear `High`!
+ * Both `ClearanceReceipt.reviewerPool` and `hasValidHumanApproval` use this exact pool list.
+ */
+export function resolveRequiredApprovalPools(
+  manifest: DiffManifest,
+  finalTier: Tier,
+  policy: PolicySet
+): Array<ReadonlySet<string>> {
   if (finalTier === "low") return [];
 
-  const pool = new Set<string>();
+  const coreMaintainers = policy.codeownersPools["@wicket-demo/core-maintainers"] ?? [];
+  const allCodeowners = new Set<string>(Object.values(policy.codeownersPools).flat());
+
   const normPaths = manifest.files
     .flatMap((f) => [f.oldPath, f.newPath])
     .filter((p): p is string => p !== null)
     .map((p) => normalizeRepoPath(p))
     .filter((p): p is string => p !== null);
 
+  const pools: Array<ReadonlySet<string>> = [];
+
+  const touchesControlPlane = normPaths.some((p) =>
+    policy.controlPlanePatterns.some((pat) => matchGlob(p, pat))
+  );
+  if (touchesControlPlane && coreMaintainers.length > 0) {
+    pools.push(new Set(coreMaintainers));
+  }
+
   for (const domain of Object.values(policy.domains)) {
     if (normPaths.some((p) => domain.paths.some((pat) => matchGlob(p, pat)))) {
-      for (const peer of domain.peers) pool.add(peer);
-      if (pool.size < 2) {
-        for (const fb of domain.fallback) pool.add(fb);
+      if (finalTier === "medium") {
+        const peerPool = new Set<string>(domain.peers);
+        if (peerPool.size < 2) {
+          for (const fb of domain.fallback) peerPool.add(fb);
+        }
+        pools.push(peerPool);
+      } else {
+        const domainOwnerPool = new Set<string>(coreMaintainers);
+        for (const candidate of [...domain.peers, ...domain.fallback]) {
+          if (allCodeowners.has(candidate)) {
+            domainOwnerPool.add(candidate);
+          }
+        }
+        pools.push(domainOwnerPool);
       }
     }
   }
 
-  if (finalTier === "high" || pool.size === 0) {
-    for (const member of policy.codeownersPools["@wicket-demo/core-maintainers"] ?? []) {
-      pool.add(member);
-    }
+  if (pools.length === 0) {
+    pools.push(new Set(coreMaintainers));
   }
 
-  return Array.from(pool).sort();
+  return pools;
+}
+
+function unionSortedPools(pools: ReadonlyArray<ReadonlySet<string>>): string[] {
+  const out = new Set<string>();
+  for (const p of pools) {
+    for (const member of p) out.add(member);
+  }
+  return Array.from(out).sort();
 }
 
 function resolveAllTrustedReviewers(policy: PolicySet): {
@@ -61,19 +102,21 @@ function resolveAllTrustedReviewers(policy: PolicySet): {
 
 /**
  * Reduce chronological review events on a PR into whether Ask human review requirements are satisfied
- * on the exact current `headSha`.
+ * on the exact current `headSha`:
  * - Excludes bots, author self-approvals, and unrelated public accounts outside configured peer/owner pools.
  * - Ignores stale-SHA approvals so they can never overwrite an active CHANGES_REQUESTED objection.
- * - Blocks whenever any eligible reviewer's latest effective state is CHANGES_REQUESTED.
+ * - Blocks whenever any configured repository peer/owner has an active CHANGES_REQUESTED objection.
+ * - Enforces that EVERY required domain/owner pool for the PR has at least one current-head approval.
  */
 export function hasValidHumanApproval(options: {
   headSha: string;
   finalTier: Tier;
   reviews: readonly HumanApproval[];
-  eligiblePeers?: ReadonlySet<string>;
-  eligibleOwners?: ReadonlySet<string>;
+  requiredPools?: ReadonlyArray<ReadonlySet<string>>;
+  allTrustedPeers?: ReadonlySet<string>;
+  allTrustedOwners?: ReadonlySet<string>;
 }): boolean {
-  const { headSha, finalTier, reviews, eligiblePeers, eligibleOwners } = options;
+  const { headSha, finalTier, reviews, requiredPools, allTrustedPeers, allTrustedOwners } = options;
   if (finalTier === "low") return true;
 
   const latestByReviewer = new Map<
@@ -85,19 +128,17 @@ export function hasValidHumanApproval(options: {
     if (rev.isBot || rev.isAuthor) continue;
     if (rev.state === "COMMENTED") continue;
 
-    const isOwner = eligibleOwners
-      ? eligibleOwners.has(rev.reviewer) && rev.isCodeowner !== false
+    const isOwner = allTrustedOwners
+      ? allTrustedOwners.has(rev.reviewer) && rev.isCodeowner !== false
       : Boolean(rev.isCodeowner);
-    const isPeer = eligiblePeers
-      ? (eligiblePeers.has(rev.reviewer) && rev.isPeer !== false) || isOwner
+    const isPeer = allTrustedPeers
+      ? (allTrustedPeers.has(rev.reviewer) && rev.isPeer !== false) || isOwner
       : Boolean(rev.isPeer) || isOwner;
 
-    // Unrelated public accounts hold neither peer nor owner review authority.
     if (!isPeer && !isOwner) {
       continue;
     }
 
-    // Ignore stale approvals from older commits; never let a stale approval overwrite an active CHANGES_REQUESTED!
     if (rev.state === "APPROVED" && rev.headSha !== headSha) {
       continue;
     }
@@ -109,13 +150,28 @@ export function hasValidHumanApproval(options: {
     });
   }
 
-  let hasPeerApproval = false;
-  let hasOwnerApproval = false;
-
   for (const entry of latestByReviewer.values()) {
     if (entry.state === "CHANGES_REQUESTED") {
       return false;
     }
+  }
+
+  if (requiredPools && requiredPools.length > 0) {
+    return requiredPools.every((pool) => {
+      for (const member of pool) {
+        const entry = latestByReviewer.get(member);
+        if (!entry || entry.state !== "APPROVED") continue;
+        if (finalTier === "high" && !entry.isCodeowner) continue;
+        if (finalTier === "medium" && !entry.isPeer) continue;
+        return true;
+      }
+      return false;
+    });
+  }
+
+  let hasPeerApproval = false;
+  let hasOwnerApproval = false;
+  for (const entry of latestByReviewer.values()) {
     if (entry.state === "APPROVED") {
       if (entry.isPeer) hasPeerApproval = true;
       if (entry.isCodeowner) hasOwnerApproval = true;
@@ -227,7 +283,7 @@ export async function routeCandidate(options: {
       });
 
   // Sticky anti-grade-shopping across real evaluated/failed attempts on the same (baseSha, headSha, policyDigest).
-  // Note: `awaiting_dispatch` has `llmTier: null`, so an unpaid hold never poisons a later paid Low run!
+  // First unpaid `awaiting_dispatch` hold has `llmTier: null` (neutral), while a refresh after High inherits `High`.
   let effectiveLlmTier: Tier | null = ratchet.llmTier;
   for (const prev of priorAttempts) {
     if (
@@ -269,11 +325,11 @@ export async function routeCandidate(options: {
     lane = "ask-owner";
   }
 
-  const reviewerPool = resolveReviewerPool(manifest, awaitingAuthorizedJudgment ? "high" : finalTier, policy);
+  const poolTier: Tier = awaitingAuthorizedJudgment ? "high" : finalTier;
+  const requiredPools = resolveRequiredApprovalPools(manifest, poolTier, policy);
+  const reviewerPool = unionSortedPools(requiredPools);
   const trusted = resolveAllTrustedReviewers(policy);
-  const eligiblePeersForPr = new Set<string>([...reviewerPool, ...trusted.owners]);
 
-  // Failed/missing/untrusted/mismatched Checks OR awaiting authorized dispatch ALWAYS produce failure!
   const askApproved =
     checksAccepted &&
     !awaitingAuthorizedJudgment &&
@@ -282,8 +338,9 @@ export async function routeCandidate(options: {
       headSha: manifest.headSha,
       finalTier,
       reviews,
-      eligiblePeers: eligiblePeersForPr,
-      eligibleOwners: trusted.owners,
+      requiredPools,
+      allTrustedPeers: trusted.peers,
+      allTrustedOwners: trusted.owners,
     });
 
   const clearanceConclusion: "success" | "failure" =

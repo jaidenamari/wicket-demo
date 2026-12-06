@@ -133,7 +133,7 @@ export function createClaudeCliJudge(options?: {
   timeoutMs?: number;
   maxStdoutBytes?: number;
 }): JudgeRunner & ConfiguredJudge {
-  const model = options?.model || "claude-sonnet-5-5";
+  const model = options?.model || "claude-opus-5-5";
   const command = options?.command || "claude";
   const timeoutMs = options?.timeoutMs ?? 45_000;
   const maxStdoutBytes = options?.maxStdoutBytes ?? 65_536;

@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import type { DiffFile, DiffManifest, Tier } from "./types.ts";
+import type { DiffFile, DiffHunk, DiffManifest, Tier } from "./types.ts";
 
 function unquoteGitPath(raw: string): string {
   const s = raw.trim();
@@ -16,13 +16,16 @@ function unquoteGitPath(raw: string): string {
 }
 
 /**
- * Parse a standard unified git diff (`git diff -M` / `.patch` text) into a DiffFile array.
+ * Parse a standard unified git diff (`git diff -M` / `.patch` text) into a DiffFile array,
+ * preserving ordered hunks, hunk headers, and unchanged surrounding context lines alongside
+ * extracted added/removed line arrays.
  */
 export function parseUnifiedDiff(patchText: string): DiffFile[] {
   const files: DiffFile[] = [];
   const lines = patchText.split(/\r?\n/);
 
   let current: DiffFile | null = null;
+  let currentHunk: DiffHunk | null = null;
   let inHunk = false;
 
   const pushCurrent = () => {
@@ -31,6 +34,7 @@ export function parseUnifiedDiff(patchText: string): DiffFile[] {
       current.removedCount = current.removedLines.length;
       files.push(current);
       current = null;
+      currentHunk = null;
       inHunk = false;
     }
   };
@@ -49,6 +53,7 @@ export function parseUnifiedDiff(patchText: string): DiffFile[] {
         removedLines: [],
         addedCount: 0,
         removedCount: 0,
+        hunks: [],
       };
       continue;
     }
@@ -100,18 +105,26 @@ export function parseUnifiedDiff(patchText: string): DiffFile[] {
         }
       } else if (line.startsWith("@@ ")) {
         inHunk = true;
+        currentHunk = { header: line, lines: [] };
+        current.hunks?.push(currentHunk);
       }
       continue;
     }
 
     if (line.startsWith("@@ ")) {
       inHunk = true;
+      currentHunk = { header: line, lines: [] };
+      current.hunks?.push(currentHunk);
       continue;
     }
     if (line.startsWith("+")) {
       current.addedLines.push(line.slice(1));
+      currentHunk?.lines.push(line);
     } else if (line.startsWith("-")) {
       current.removedLines.push(line.slice(1));
+      currentHunk?.lines.push(line);
+    } else if (line.startsWith(" ") || line.startsWith("\\")) {
+      currentHunk?.lines.push(line);
     }
   }
 
@@ -136,7 +149,9 @@ function isGitAncestor(repoDir: string, ancestorSha: string, descendantSha: stri
 
 /**
  * Resolve and cryptographically verify that `mergeCommitSha` is the genuine merge candidate of
- * `(baseSha, headSha)` — rejecting unrelated commits (such as passing `--merge <baseSha>` when `headSha` differs).
+ * `(baseSha, headSha)`. When `--merge` is omitted on diverged branches, materializes a deterministic,
+ * timestamp-invariant 2-parent merge commit (`GIT_AUTHOR_DATE = GIT_COMMITTER_DATE = "0 +0000"`) so
+ * separate stages (`policy` -> `judge` -> `publish`) always derive the exact same `mergeCommitSha`.
  */
 export function resolveVerifiedMergeCandidate(options: {
   repoDir: string;
@@ -170,7 +185,6 @@ export function resolveVerifiedMergeCandidate(options: {
       return { baseSha, headSha, mergeCommitSha: mergeSha, diffTreeSha: mergeSha };
     }
 
-    // Must be a 2-parent merge commit with parent1 == baseSha and parent2 == headSha.
     const parentLine = execFileSync("git", ["rev-list", "--parents", "-n", "1", mergeSha], {
       cwd: repoDir,
       encoding: "utf8",
@@ -184,13 +198,10 @@ export function resolveVerifiedMergeCandidate(options: {
     return { baseSha, headSha, mergeCommitSha: mergeSha, diffTreeSha: mergeSha };
   }
 
-  // When --merge is omitted: if headSha is a fast-forward descendant of baseSha, headSha IS the merged state.
   if (headSha === baseSha || isGitAncestor(repoDir, baseSha, headSha)) {
     return { baseSha, headSha, mergeCommitSha: headSha, diffTreeSha: headSha };
   }
 
-  // Diverged branch without an explicit merge commit: materialize an immutable 2-parent merge commit object
-  // in `.git/objects` so both diff classification AND detached-worktree check execution inspect the exact same merged tree!
   const treeSha = execFileSync("git", ["merge-tree", "--write-tree", baseSha, headSha], {
     cwd: repoDir,
     encoding: "utf8",
@@ -205,8 +216,10 @@ export function resolveVerifiedMergeCandidate(options: {
         ...process.env,
         GIT_AUTHOR_NAME: "Wicket Gate",
         GIT_AUTHOR_EMAIL: "wicket@localhost",
+        GIT_AUTHOR_DATE: "1970-01-01T00:00:00Z",
         GIT_COMMITTER_NAME: "Wicket Gate",
         GIT_COMMITTER_EMAIL: "wicket@localhost",
+        GIT_COMMITTER_DATE: "1970-01-01T00:00:00Z",
       },
     }
   ).trim();
@@ -240,7 +253,7 @@ export function readGitDiffManifest(options: {
       "diff",
       "--find-renames=50%",
       "--no-ext-diff",
-      "--unified=3",
+      "--unified=5",
       verified.baseSha,
       verified.diffTreeSha,
     ],

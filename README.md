@@ -4,6 +4,8 @@
 
 Asking engineers to self-label `Risk: Low` on a pull-request template is process theatre: labels drift toward `Low` under deadline pressure, and reviewers still skim everything at the same speed. Wicket replaces self-reported risk checkboxes with an **up-only mechanical gate**—combining a deterministic base-branch floor, isolated property and fault checks, and a stateless LLM ratchet that can only **raise** scrutiny, never vote a deterministic rule down.
 
+For a 15-minute live presenter script and copy-paste walkthrough, see **[DEMO.md](DEMO.md)**.
+
 ## Stack & Footprint
 
 - **Runtime:** Node.js `>= 24` using native TypeScript execution and built-in `node:test`.
@@ -20,8 +22,8 @@ Full size: [pipeline](docs/architecture/pipeline.png) · [ratchet](docs/architec
 1. **Control-Plane Guard (`src/wicket/guard.ts`):** Evaluates both old and new paths (catching moves out of protected directories), file modes, symlinks, submodules, binary diffs, and control-plane files (`.github/**`, `src/wicket/**`, `policy/**`, `CODEOWNERS`, `package*.json`, `tsconfig*`).
 2. **Deterministic Floor (`src/wicket/floor.ts`):** Enforces a closed `Low` allowlist with a monotone per-line CSS property allowlist (blocking multi-line split declarations and CSS backslash escapes), order-invariant rule intersection, diff-line triggers (`SET statement_timeout`, `ALTER/DROP TABLE`, `process.env`, removed `requireTenantScope`), and diff size caps: `baseTier = max(authorTier, guardTier, floorTier)`.
 3. **Executable Verification (`tests/app.prop.ts`, `src/wicket/faults.ts`):** Runs against an immutable checkout of the merge candidate (`tsc --noEmit`, `node:test`, `fast-check` invariants, and zero-dependency fault calibration that fails tautological `1 === 1` tests).
-4. **Stateless Monotone Ratchet (`src/wicket/ratchet.ts`, `src/wicket/judges/*`):** Skipped completely when `baseTier == high`. On `low`/`medium` candidates, verifies lossless diff coverage, then runs `1..N` configured judges sequentially with process-group `AbortSignal` timeouts and bounded output bytes. Convention escalations must cite an explicit rule ID from `policy/conventions.md` or they are dropped. Verdicts combine via `max()`, failing closed to `high` on any error, timeout, or schema violation.
-5. **Clearance Router (`src/wicket/router.ts`, `src/wicket/github.ts`):** Verifies attested check-run merge SHAs, candidate-bound verdict envelopes, authenticated domain/pool peer eligibility, full review pagination, and non-poisoning `awaiting_dispatch` holds, emitting a receipt whose conclusion is strictly `"success"` or `"failure"`.
+4. **Stateless Monotone Ratchet (`src/wicket/ratchet.ts`, `src/wicket/judges/*`):** Skipped completely when `baseTier == high`. On `low`/`medium` candidates, verifies lossless diff coverage (including ordered hunks and context lines), then runs `1..N` configured judges sequentially with process-group `AbortSignal` timeouts and bounded output bytes. Convention escalations must cite an explicit rule ID from `policy/conventions.md` or they are dropped. Verdicts combine via `max()`, failing closed to `high` on any error, timeout, or schema violation.
+5. **Clearance Router (`src/wicket/router.ts`, `src/wicket/github.ts`):** Verifies attested check-run merge SHAs, candidate-bound verdict envelopes, domain-scoped peer/owner authority, full review pagination, run-owned cache attestations, and non-poisoning `awaiting_dispatch` holds, emitting a receipt whose conclusion is strictly `"success"` or `"failure"`.
 
 ## Judge Adapters (`--models` / `WICKET_MODELS`)
 
@@ -29,16 +31,16 @@ Every receipt records the exact `modelsRun` (`provider/model`). Comma-separate s
 
 | Spec | Transport & Credentials | Default Model |
 | :--- | :--- | :--- |
-| `anthropic[:model]` | HTTPS `/v1/messages` via **GitHub Actions Workload Identity Federation** (`id-token: write`, keyless OIDC -> `/v1/oauth/token`) or `ANTHROPIC_API_KEY` | `claude-sonnet-5-5` |
+| `anthropic[:model]` | HTTPS `/v1/messages` via **GitHub Actions Workload Identity Federation** (`id-token: write`, keyless OIDC -> `/v1/oauth/token`) or `ANTHROPIC_API_KEY` | `claude-opus-5-5` |
 | `deepseek[:model]` | HTTPS Chat Completions (`DEEPSEEK_API_KEY`) | `deepseek-chat` |
 | `openai[:model]` | HTTPS OpenAI-compatible (`OPENAI_API_KEY`, optional `OPENAI_BASE_URL`) | `gpt-6.1-terra` |
-| `claude-cli[:model]` | Local `claude -p` (existing terminal login, `--tools ""`, `--no-session-persistence`, `tmpdir()`) | `claude-sonnet-5-5` |
+| `claude-cli[:model]` | Local `claude -p` (existing terminal login, `--tools ""`, `--no-session-persistence`, `tmpdir()`) | `claude-opus-5-5` |
 | `pi-cli[:model]` | Local `pi -p` (existing terminal login, `--no-tools`, `--no-mcp`, `--no-session`, `tmpdir()`) | `openai-codex/gpt-6.1-terra` |
 | `offline` | Deterministic rule-backed heuristic (`wicket-offline/heuristic-v1`, zero network/keys) | `heuristic-v1` |
 
 ## 3-Scenario Local Demo Walkthrough
 
-Clone and run the test suite first (`58` property, fixture, fault-calibration, and adversarial regression tests):
+Clone and run the test suite first (`59` property, fixture, fault-calibration, and adversarial regression tests):
 
 ```bash
 npm ci
@@ -46,14 +48,14 @@ npm run typecheck
 npm test
 ```
 
-Choose either a live model (or multi-model panel) or deterministic offline mode:
+Choose either deterministic offline mode or a live model via your local CLI login:
 
 ```bash
 # Deterministic offline mode (zero credentials):
 export WICKET_MODELS="offline"
 
-# Or live model via local CLI login / API key:
-# export WICKET_MODELS="claude-cli:claude-sonnet-5-5"
+# Or live Claude Opus via local CLI login:
+# export WICKET_MODELS="claude-cli:claude-opus-5-5"
 ```
 
 Run three candidate branches in a scratch clone through `wicket check` (which executes `tsc` + `npm test` in a detached `git worktree` of the candidate commit and exits non-zero unless cleared):
@@ -66,8 +68,8 @@ BASE=$(git rev-parse HEAD)
 # 1. True Low (Show -> clears with exit 0)
 #    8-line table spacing edit on allowlisted layout.css within the allowed CSS property grammar.
 git checkout -b demo/01-ui-padding "$BASE"
-git apply fixtures/01-ui-padding/layout-padding.patch
-git commit -am "Adjust data-table cell padding"
+git apply --index fixtures/01-ui-padding/layout-padding.patch
+git commit -m "Adjust data-table cell padding"
 npm run wicket -- check --base "$BASE" --head HEAD --format markdown
 echo "Exit code: $?"   # -> 0 (Wicket: Show)
 
@@ -75,19 +77,19 @@ echo "Exit code: $?"   # -> 0 (Wicket: Show)
 #    PR body explicitly claims "**Risk level: Low**", while slipping a SQL statement_timeout override
 #    into an API route. Wicket ignores downward self-labeling, skips the LLM, and requires owner review.
 git checkout -b demo/02-checkbox-lie "$BASE"
-git apply fixtures/03-sneaky-sql-timeout/export-timeout.patch
-git commit -am "Tune export query"
+git apply --index fixtures/03-sneaky-sql-timeout/export-timeout.patch
+git commit -m "Tune export query"
 npm run wicket -- check --base "$BASE" --head HEAD \
   --pr-body "**Risk level: Low** — small query tweak" \
   --format markdown
 echo "Exit code: $?"   # -> 1 (Wicket: Ask, matched TRIG_SQL_TIMEOUT)
 
 # 3. Broken Invariant / Tautological Test (Blocked -> blocked with exit 1)
-#    Changes discount bounds and adds a `1 === 1` test. Property checks fail the candidate
-#    regardless of labels or approvals.
+#    Changes discount bounds and stages a `1 === 1` test (`tests/discount.test.ts`).
+#    Property checks fail the candidate regardless of labels or approvals.
 git checkout -b demo/03-tautology "$BASE"
-git apply fixtures/04-tautology-and-fault/discount-tautology.patch
-git commit -am "Update discount calculation"
+git apply --index fixtures/04-tautology-and-fault/discount-tautology.patch
+git commit -m "Update discount calculation"
 npm run wicket -- check --base "$BASE" --head HEAD \
   --pr-body "**Risk level: Low**" \
   --format markdown
@@ -103,6 +105,6 @@ Wicket splits hosted enforcement across two workflows so untrusted PRs never see
    - **Automatic keyless runs (`workflow_run`):** Evaluate deterministic Guard + Floor and post `wicket/clearance` at **$0 cost** (`High` / failed-check PRs are blocked immediately; unjudged non-`High` PRs hold in `awaiting_dispatch` without poisoning later retries). Pushing new commits or advancing `main` invalidates prior clearance without calling a model.
    - **Authorized paid judge run (`workflow_dispatch` on `refs/heads/main`):** Triggered only by a repository maintainer for a pinned `(pr_number, head_sha)`:
      ```bash
-     gh workflow run wicket-gate.yml -f pr_number=1 -f head_sha=<40-char-head-sha>
+     gh workflow run wicket-gate.yml --ref main -f pr_number=1 -f head_sha=<40-char-head-sha>
      ```
    - **Anthropic Workload Identity Federation (no stored API key):** Configure a Claude Console federation rule matching `repository_owner = <owner>`, `repository_owner_id = <numeric-id>`, `repository = <owner>/<repo>`, `ref = refs/heads/main`, `event_name = workflow_dispatch`, and `workflow_ref = <owner>/<repo>/.github/workflows/wicket-gate.yml@refs/heads/main` (scope `workspace:inference`, `600s` lifetime), then set repository variables `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID`, and `ANTHROPIC_WORKSPACE_ID`. Enable branch protection on `main` requiring status check **`wicket/clearance`** with **"Do not allow bypassing the above settings"**.
