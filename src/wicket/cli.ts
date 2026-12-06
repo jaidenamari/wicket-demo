@@ -349,7 +349,7 @@ async function main(): Promise<void> {
     ) {
       preEvaluatedRatchet = {
         status: "failed_closed",
-        llmTier: "high",
+        llmTier: null,
         modelsRun: [],
         citedConventionIds: [],
         testBloat: false,
@@ -365,7 +365,7 @@ async function main(): Promise<void> {
         const msg = err instanceof Error ? err.message : String(err);
         preEvaluatedRatchet = {
           status: "failed_closed",
-          llmTier: "high",
+          llmTier: null,
           modelsRun: [],
           citedConventionIds: [],
           testBloat: false,

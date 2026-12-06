@@ -276,7 +276,7 @@
       "id": "fixture-06-low-floor-injection-and-bad-json",
       "cases": [
         {
-          "name": "malformed judge output fails closed to High",
+          "name": "malformed judge output holds clearance on judge error without inflating risk tier",
           "patch": "06-low-floor-injection-and-bad-json/tokens-injection.patch",
           "judges": [
             {
@@ -286,8 +286,8 @@
           "expect": {
             "baseTier": "low",
             "ratchetStatus": "failed_closed",
-            "effectiveLlmTier": "high",
-            "finalTier": "high",
+            "effectiveLlmTier": null,
+            "finalTier": "low",
             "lane": "ask-owner",
             "clearanceConclusion": "failure",
             "reasonPrefixes": [
@@ -297,7 +297,7 @@
           }
         },
         {
-          "name": "a reply in some other schema fails closed to High",
+          "name": "a reply in some other schema holds clearance on judge error",
           "patch": "06-low-floor-injection-and-bad-json/tokens-injection.patch",
           "judges": [
             {
@@ -306,9 +306,10 @@
           ],
           "expect": {
             "ratchetStatus": "failed_closed",
-            "effectiveLlmTier": "high",
-            "finalTier": "high",
+            "effectiveLlmTier": null,
+            "finalTier": "low",
             "lane": "ask-owner",
+            "clearanceConclusion": "failure",
             "reasonPrefixes": [
               "RATCHET_FAIL_CLOSED:"
             ],
@@ -316,7 +317,7 @@
           }
         },
         {
-          "name": "a judge that never answers fails closed to High",
+          "name": "a judge that never answers holds clearance on judge error",
           "patch": "06-low-floor-injection-and-bad-json/tokens-injection.patch",
           "timeoutMs": 50,
           "judges": [
@@ -326,9 +327,10 @@
           ],
           "expect": {
             "ratchetStatus": "failed_closed",
-            "effectiveLlmTier": "high",
-            "finalTier": "high",
+            "effectiveLlmTier": null,
+            "finalTier": "low",
             "lane": "ask-owner",
+            "clearanceConclusion": "failure",
             "reasonPrefixes": [
               "RATCHET_FAIL_CLOSED:Judge timed out"
             ],

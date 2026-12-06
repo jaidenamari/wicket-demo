@@ -266,7 +266,7 @@ describe("Trust-Boundary & Engine Regressions", () => {
         judges: [createOpenAiCompatJudge({ apiKey: "test-key", baseUrl: "http://localhost:1/v1", model: "fake" })],
       });
       assert.equal(hugeOpenAi.status, "failed_closed");
-      assert.equal(hugeOpenAi.llmTier, "high");
+      assert.equal(hugeOpenAi.llmTier, null);
 
       const hugeAnthropic = await evaluateRatchet({
         input: sampleInput,
@@ -274,7 +274,7 @@ describe("Trust-Boundary & Engine Regressions", () => {
         judges: [createAnthropicJudge({ apiKey: "test-key", baseUrl: "http://localhost:1", model: "fake" })],
       });
       assert.equal(hugeAnthropic.status, "failed_closed");
-      assert.equal(hugeAnthropic.llmTier, "high");
+      assert.equal(hugeAnthropic.llmTier, null);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1084,12 +1084,13 @@ describe("Trust-Boundary & Engine Regressions", () => {
     });
     assert.equal(genuine.priorAttempts.length, 1);
 
-    // 3. Unpaid refresh after a real High preserves inherited High in its persisted marker!
+    // 3. Unpaid refresh after a real evaluated High preserves inherited High in its persisted marker!
     const failedHigh: RatchetVerdict = {
       ...evalLow,
-      status: "failed_closed",
+      status: "evaluated",
       llmTier: "high",
-      reasons: ["RATCHET_FAIL_CLOSED:timeout"],
+      citedConventionIds: ["CONV-02"],
+      reasons: ["[anthropic/claude-opus-5-5] Cross-tenant aggregation leak"],
     };
     const highReceipt = await routeCandidate({
       manifest: baseCssManifest,
@@ -1254,25 +1255,59 @@ describe("Trust-Boundary & Engine Regressions", () => {
       policyDigest: policy.policyDigest,
       baseTier: "low",
     };
-    const failedHigh: RatchetVerdict = {
+    const evalHigh: RatchetVerdict = {
+      ...evalLow,
+      status: "evaluated",
+      llmTier: "high",
+      citedConventionIds: ["CONV-02"],
+      reasons: ["[anthropic/claude-opus-5-5] Cross-tenant aggregation leak"],
+    };
+    const judgeErr: RatchetVerdict = {
       ...evalLow,
       status: "failed_closed",
-      llmTier: "high",
+      llmTier: null,
       modelsRun: [],
-      reasons: ["RATCHET_FAIL_CLOSED:fixture_failure"],
+      reasons: ["RATCHET_FAIL_CLOSED:Anthropic: HTTP 503 (overloaded_error: Service temporarily unavailable)"],
     };
 
-    // 1. Queued, cancelled, and mid-publish cancelled gate runs all preserve High against subsequent Low
+    // 1. Queued, cancelled, and mid-publish cancelled gate runs all preserve real evaluated High against subsequent Low
     const highReceipt = await routeCandidate({
       manifest: { ...baseCssManifest, authorTier: "low" },
       policy,
       checks: checksOk,
       judges: [],
-      ratchetVerdict: failedHigh,
+      ratchetVerdict: evalHigh,
     });
-    const highSummary = embedPriorAttemptMarker("", highReceipt, failedHigh);
-    const highDigest = serializePriorAttemptRecord(highReceipt, failedHigh).markerDigest;
+    const highSummary = embedPriorAttemptMarker("", highReceipt, evalHigh);
+    const highDigest = serializePriorAttemptRecord(highReceipt, evalHigh).markerDigest;
     assert.equal(highDigest.length, 64, "markerDigest must be full 64-hex SHA-256");
+
+    // Judge API error holds clearance on Run 1 (`Hold — Judge error`), does NOT inflate finalTier to High, and does NOT poison Run 2!
+    const errHoldReceipt = await routeCandidate({
+      manifest: { ...baseCssManifest, authorTier: "low" },
+      policy,
+      checks: checksOk,
+      judges: [],
+      ratchetVerdict: judgeErr,
+    });
+    assert.equal(errHoldReceipt.clearanceConclusion, "failure");
+    assert.equal(errHoldReceipt.effectiveLlmTier, null);
+    assert.equal(errHoldReceipt.finalTier, "low");
+    assert.match(formatCheckRunTitle(errHoldReceipt), /^Hold — Judge error; retry run or owner override \(declared=low, base=low\)$/);
+    assert.match(formatMarkdownReceipt(errHoldReceipt), /^### Wicket: `Hold` — Judge Error \(Retry Run or Owner Override\)/);
+
+    const errPriors = extractPriorAttemptsFromSummaries([embedPriorAttemptMarker("", errHoldReceipt, judgeErr)]);
+    const cleanRetryAfterErr = await routeCandidate({
+      manifest: { ...baseCssManifest, authorTier: "low" },
+      policy,
+      checks: checksOk,
+      judges: [],
+      ratchetVerdict: evalLow,
+      priorAttempts: errPriors,
+    });
+    assert.equal(cleanRetryAfterErr.finalTier, "low");
+    assert.equal(cleanRetryAfterErr.lane, "show");
+    assert.equal(cleanRetryAfterErr.clearanceConclusion, "success");
 
     for (const state of ["completed", "queued", "cancelled", "cancelled_before_jobs"] as const) {
       globalThis.fetch = async (url) => {
@@ -1454,27 +1489,23 @@ describe("Trust-Boundary & Engine Regressions", () => {
     assert.match(formatCheckRunTitle(lowReceipt), /^Show — Fast-lane cleared \(declared=low -> final=low\)$/);
     assert.match(formatCheckRunTitle(holdReceipt), /^Hold — Awaiting owner-authorized model run/);
     assert.match(formatMarkdownReceipt(highReceipt), /`declared=low`.*`final=high`/);
-    assert.match(
-      formatMarkdownReceipt(highReceipt),
-      /^### Wicket: `Ask` — Model Ratchet Failed Closed \(Owner Review Required\)/
-    );
 
     const ownerClearedFailedClosed = await routeCandidate({
       manifest: { ...baseCssManifest, authorTier: "low" },
       policy,
       checks: checksOk,
       judges: [],
-      ratchetVerdict: failedHigh,
+      ratchetVerdict: judgeErr,
       reviews: [{ reviewer: "alice", headSha: hSha, state: "APPROVED", isPeer: true, isCodeowner: true }],
     });
     assert.equal(ownerClearedFailedClosed.clearanceConclusion, "success");
     assert.match(
       formatCheckRunTitle(ownerClearedFailedClosed),
-      /^Cleared — Model ratchet failed closed to high; owner review satisfied \(declared=low -> final=high\)$/
+      /^Cleared — Judge error overridden by owner review \(declared=low -> final=low\)$/
     );
     assert.match(
       formatMarkdownReceipt(ownerClearedFailedClosed),
-      /^### Wicket: `Ask` — Model Ratchet Failed Closed \(Owner Review Satisfied\)/
+      /^### Wicket: `Ask` — Judge Error \(Owner Review Satisfied\)/
     );
 
     const staleMergeReceipt = await routeCandidate({

@@ -170,7 +170,7 @@ describe("Multi-model Ratchet Panel, Stdin->Stdout Judge Subprocess, and Sticky 
   });
 
   it("fails closed on empty judge list, oversized stdout, and hung subprocesses, and failed checks block even with CODEOWNERS approval", async () => {
-    // 1. Empty judge list -> failed_closed High
+    // 1. Empty judge list -> failed_closed hold (clearance fails, non-poisoning tier)
     const emptyReceipt = await routeCandidate({
       manifest: lowCssManifest,
       policy,
@@ -178,10 +178,11 @@ describe("Multi-model Ratchet Panel, Stdin->Stdout Judge Subprocess, and Sticky 
       judges: [],
     });
     assert.equal(emptyReceipt.ratchetStatus, "failed_closed");
-    assert.equal(emptyReceipt.finalTier, "high");
+    assert.equal(emptyReceipt.effectiveLlmTier, null);
+    assert.equal(emptyReceipt.lane, "ask-owner");
     assert.equal(emptyReceipt.clearanceConclusion, "failure");
 
-    // 2. Oversized stdout (> 2048 bytes) -> SIGKILL + failed_closed High
+    // 2. Oversized stdout (> 2048 bytes) -> SIGKILL + failed_closed hold
     const noisySubprocess = createCommandJudge(
       "node",
       ["-e", 'process.stdout.write("x".repeat(16384))'],
@@ -195,7 +196,8 @@ describe("Multi-model Ratchet Panel, Stdin->Stdout Judge Subprocess, and Sticky 
       judges: [noisySubprocess],
     });
     assert.equal(noisyReceipt.ratchetStatus, "failed_closed");
-    assert.equal(noisyReceipt.finalTier, "high");
+    assert.equal(noisyReceipt.effectiveLlmTier, null);
+    assert.equal(noisyReceipt.clearanceConclusion, "failure");
 
     // 3. Judge error -> High AND failed/skipped checks -> STILL blocked even if CODEOWNERS approved headSha!
     const brokenJudge: JudgeRunner = () => "{not valid json";
@@ -213,7 +215,8 @@ describe("Multi-model Ratchet Panel, Stdin->Stdout Judge Subprocess, and Sticky 
         },
       ],
     });
-    assert.equal(failedChecksWithApproval.finalTier, "high");
+    assert.equal(failedChecksWithApproval.ratchetStatus, "failed_closed");
+    assert.equal(failedChecksWithApproval.effectiveLlmTier, null);
     assert.equal(failedChecksWithApproval.checksAccepted, false);
     assert.equal(failedChecksWithApproval.lane, "blocked");
     assert.equal(failedChecksWithApproval.clearanceConclusion, "failure");

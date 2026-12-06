@@ -201,7 +201,7 @@ function validateSuppliedRatchetVerdict(
 ): RatchetVerdict {
   const failClosed = (reason: string): RatchetVerdict => ({
     status: "failed_closed",
-    llmTier: "high",
+    llmTier: null,
     modelsRun: [],
     citedConventionIds: [],
     testBloat: false,
@@ -233,7 +233,7 @@ function validateSuppliedRatchetVerdict(
       return failClosed("invalid_awaiting_dispatch");
     }
   } else if (verdict.status === "failed_closed") {
-    if (verdict.llmTier !== "high") {
+    if (verdict.llmTier !== null && !isTier(verdict.llmTier)) {
       return failClosed("invalid_failed_closed_tier");
     }
   } else if (verdict.status === "evaluated") {
@@ -323,11 +323,12 @@ export async function routeCandidate(options: {
     shaMatchesCandidate;
 
   const awaitingAuthorizedJudgment = ratchet.status === "awaiting_dispatch";
+  const judgeFailed = ratchet.status === "failed_closed";
 
   let lane: Lane;
   if (!checksAccepted) {
     lane = "blocked";
-  } else if (awaitingAuthorizedJudgment) {
+  } else if (awaitingAuthorizedJudgment || judgeFailed) {
     lane = "ask-owner";
   } else if (finalTier === "low") {
     lane = "show";
@@ -337,7 +338,7 @@ export async function routeCandidate(options: {
     lane = "ask-owner";
   }
 
-  const poolTier: Tier = awaitingAuthorizedJudgment ? "high" : finalTier;
+  const poolTier: Tier = awaitingAuthorizedJudgment || judgeFailed ? "high" : finalTier;
   const requiredPools = resolveRequiredApprovalPools(manifest, poolTier, policy);
   const reviewerPool = unionSortedPools(requiredPools);
   const trusted = resolveAllTrustedReviewers(policy);
@@ -348,7 +349,7 @@ export async function routeCandidate(options: {
     lane !== "show" &&
     hasValidHumanApproval({
       headSha: manifest.headSha,
-      finalTier,
+      finalTier: poolTier,
       reviews,
       requiredPools,
       allTrustedPeers: trusted.peers,

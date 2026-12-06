@@ -210,8 +210,8 @@ export function parseRatchetVerdict(raw: string): RatchetVerdict {
   if (rec.status === "awaiting_dispatch" && rec.llmTier !== null) {
     throw new Error("awaiting_dispatch must have null llmTier");
   }
-  if (rec.status === "failed_closed" && rec.llmTier !== "high") {
-    throw new Error("failed_closed RatchetVerdict must have llmTier === 'high'");
+  if (rec.status === "failed_closed" && rec.llmTier !== null && !isTier(rec.llmTier)) {
+    throw new Error("failed_closed RatchetVerdict must have null or valid Tier llmTier");
   }
   if (rec.status === "evaluated" && !isTier(rec.llmTier)) {
     throw new Error("evaluated RatchetVerdict must have a valid Tier");
@@ -444,7 +444,7 @@ export async function evaluateRatchet(options: {
   if (judges.length === 0) {
     return {
       status: "failed_closed",
-      llmTier: "high",
+      llmTier: null,
       modelsRun: [],
       citedConventionIds: [],
       testBloat: false,
@@ -460,7 +460,7 @@ export async function evaluateRatchet(options: {
     const msg = err instanceof Error ? err.message : String(err);
     return {
       status: "failed_closed",
-      llmTier: "high",
+      llmTier: null,
       modelsRun: [],
       citedConventionIds: [],
       testBloat: false,
@@ -472,6 +472,7 @@ export async function evaluateRatchet(options: {
 
   const ruleMap = new Map(policy.conventions.map((c) => [c.id, c]));
   let combinedTier: Tier = "low";
+  let anyEvaluated = false;
   let failedClosed = false;
   let anyBloat = false;
   const modelsRun: string[] = [];
@@ -511,13 +512,13 @@ export async function evaluateRatchet(options: {
       }
 
       const modelTier = maxTier(effectiveConvTier, parsed.testTier, bloatFloor, parsed.blastTier);
+      anyEvaluated = true;
       combinedTier = maxTier(combinedTier, modelTier);
 
       for (const check of parsed.humanChecks) humanChecks.add(check);
       for (const r of parsed.reasons) reasons.add(`[${provider}/${model}] ${r}`.slice(0, 300));
     } catch (err) {
       failedClosed = true;
-      combinedTier = "high";
       const msg = err instanceof Error ? err.message : String(err);
       reasons.add(`RATCHET_FAIL_CLOSED:${escapePlainText(msg).slice(0, 260)}`);
     }
@@ -525,7 +526,7 @@ export async function evaluateRatchet(options: {
 
   return {
     status: failedClosed ? "failed_closed" : "evaluated",
-    llmTier: combinedTier,
+    llmTier: anyEvaluated ? combinedTier : null,
     modelsRun: modelsRun.sort(),
     citedConventionIds: Array.from(validConventionIds).sort(),
     testBloat: anyBloat,

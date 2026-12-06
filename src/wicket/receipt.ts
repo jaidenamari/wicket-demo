@@ -26,9 +26,9 @@ export function formatCheckRunTitle(receipt: ClearanceReceipt): string {
 
   if (receipt.ratchetStatus === "failed_closed") {
     if (receipt.clearanceConclusion === "success") {
-      return `Cleared — Model ratchet failed closed to high; owner review satisfied (declared=${declared} -> final=${receipt.finalTier})`;
+      return `Cleared — Judge error overridden by owner review (declared=${declared} -> final=${receipt.finalTier})`;
     }
-    return "Hold — Model ratchet failed closed to high (owner review required)";
+    return `Hold — Judge error; retry run or owner override (declared=${declared}, base=${receipt.baseTier})`;
   }
 
   if (receipt.clearanceConclusion === "success") {
@@ -61,7 +61,9 @@ export function formatMarkdownReceipt(receipt: ClearanceReceipt): string {
       : receipt.ratchetStatus === "awaiting_dispatch"
         ? "### Wicket: `Hold` — Awaiting Authorized Model Run"
         : receipt.ratchetStatus === "failed_closed"
-          ? `### Wicket: \`Ask\` — Model Ratchet Failed Closed (Owner Review ${receipt.clearanceConclusion === "success" ? "Satisfied" : "Required"})`
+          ? receipt.clearanceConclusion === "success"
+            ? "### Wicket: `Ask` — Judge Error (Owner Review Satisfied)"
+            : "### Wicket: `Hold` — Judge Error (Retry Run or Owner Override)"
           : receipt.lane === "show"
             ? "### Wicket: `Show` — Fast-Lane Clearance"
             : receipt.lane === "ask-peer"

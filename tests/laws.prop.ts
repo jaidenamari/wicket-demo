@@ -443,7 +443,7 @@ describe("Ratchet and Router", () => {
     );
   });
 
-  test("a tier field that is not exactly a tier fails closed to High", async () => {
+  test("a tier field that is not exactly a tier holds clearance without poisoning llmTier", async () => {
     await fc.assert(
       fc.asyncProperty(
         quietManifestArb,
@@ -457,14 +457,16 @@ describe("Ratchet and Router", () => {
           for (const r of [fromObject, fromText]) {
             if (ratchetInput(m).baseTier === "high") continue;
             assert.equal(r.status, "failed_closed");
-            assert.equal(r.llmTier, "high");
+            assert.equal(r.llmTier, null);
           }
+          const routed = await route(m, [judgeOf(raw)]);
+          assert.equal(routed.clearanceConclusion, "failure");
         }
       )
     );
   });
 
-  test("any output the schema rejects fails closed to High", async () => {
+  test("any output the schema rejects holds clearance without poisoning llmTier", async () => {
     await fc.assert(
       fc.asyncProperty(quietManifestArb, fc.oneof(fc.string(), fc.json(), fc.anything()), async (m, out) => {
         const input = ratchetInput(m);
@@ -477,24 +479,43 @@ describe("Ratchet and Router", () => {
         }
         if (parses) return;
         const r = await evaluateRatchet({ input, policy, judges: [() => out as string] });
-        assert.equal(r.llmTier, "high");
+        assert.equal(r.llmTier, null);
         assert.equal(r.status, "failed_closed");
+        const routed = await route(m, [() => out as string]);
+        assert.equal(routed.clearanceConclusion, "failure");
       })
     );
   });
 
-  test("a judge that throws or rejects fails closed to High", async () => {
+  test("a judge that throws or rejects holds clearance without poisoning retries", async () => {
     await fc.assert(
-      fc.asyncProperty(quietManifestArb, fc.boolean(), async (m, reject) => {
+      fc.asyncProperty(quietManifestArb, verdictArb, fc.boolean(), async (m, cleanVerdict, reject) => {
         const input = ratchetInput(m);
         if (input.baseTier === "high") return;
-        const judge: JudgeRunner = reject
+        const broken: JudgeRunner = reject
           ? () => Promise.reject(new Error("provider 500"))
           : () => {
               throw new Error("adapter crashed");
             };
-        const r = await evaluateRatchet({ input, policy, judges: [judge] });
-        assert.equal(r.llmTier, "high");
+        const r1 = await route(m, [broken]);
+        assert.equal(r1.ratchetStatus, "failed_closed");
+        assert.equal(r1.effectiveLlmTier, null);
+        assert.equal(r1.clearanceConclusion, "failure");
+
+        // Retry after API recovery evaluates cleanly with zero leftover High poison!
+        const r2 = await route(m, [judgeOf(cleanVerdict)], {
+          priorAttempts: [
+            {
+              baseSha: m.baseSha,
+              headSha: m.headSha,
+              policyDigest: policy.policyDigest,
+              llmTier: r1.effectiveLlmTier,
+            },
+          ],
+        });
+        const cleanDirect = await route(m, [judgeOf(cleanVerdict)]);
+        assert.equal(r2.finalTier, cleanDirect.finalTier);
+        assert.equal(r2.clearanceConclusion, cleanDirect.clearanceConclusion);
       })
     );
   });
