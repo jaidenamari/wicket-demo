@@ -179,7 +179,7 @@ export function createAnthropicJudge(options?: {
     const wif = resolveWif();
 
     if (apiKey) {
-      authHeaders.authorization = `Bearer ${apiKey}`;
+      authHeaders["x-api-key"] = apiKey;
     } else if (staticBearer) {
       authHeaders.authorization = `Bearer ${staticBearer}`;
     } else if (wif) {
@@ -222,18 +222,28 @@ export function createAnthropicJudge(options?: {
     }
     const wireText = await readBoundedResponseText(res, maxResponseBytes, runOptions?.signal);
     const body = JSON.parse(wireText) as {
+      stop_reason?: string | null;
       content?: Array<{ type: string; text?: string }>;
     };
+    if (body.stop_reason === "max_tokens") {
+      throw new Error("Anthropic response truncated at max_tokens");
+    }
     const text = (body.content ?? [])
       .filter((c) => c.type === "text" && typeof c.text === "string")
       .map((c) => c.text)
       .join("\n")
+      .trim()
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/, "")
       .trim();
     const jsonMatch = /\{[\s\S]*\}/.exec(text);
     if (!jsonMatch) {
-      throw new Error("Anthropic response contained no JSON object");
+      throw new Error(`Anthropic response contained no JSON object (stop_reason=${body.stop_reason ?? "unknown"})`);
     }
-    const parsed = JSON.parse(jsonMatch[0]) as Record<string, unknown>;
+    const parsed = JSON.parse(jsonMatch[0]) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error("Anthropic JSON output was not an object");
+    }
     return {
       ...(parsed as unknown as JudgeVerdict),
       provider: "anthropic",

@@ -143,30 +143,43 @@ export function parseJudgeVerdict(raw: string | JudgeVerdict, maxRawBytes = 65_5
   if (typeof rec.model !== "string" || rec.model.trim().length === 0 || rec.model.length > 120) {
     throw new Error("Invalid model");
   }
-  if (!isTier(rec.convTier) || !isTier(rec.testTier) || !isTier(rec.blastTier)) {
-    throw new Error("Invalid tier field in judge verdict");
+  if (!isTier(rec.convTier)) {
+    throw new Error(`Invalid convTier in judge verdict: ${String(rec.convTier).slice(0, 40)}`);
+  }
+  if (!isTier(rec.testTier)) {
+    throw new Error(`Invalid testTier in judge verdict: ${String(rec.testTier).slice(0, 40)}`);
+  }
+  if (!isTier(rec.blastTier)) {
+    throw new Error(`Invalid blastTier in judge verdict: ${String(rec.blastTier).slice(0, 40)}`);
   }
   if (typeof rec.testBloat !== "boolean") {
-    throw new Error("Invalid testBloat boolean");
+    throw new Error(`Invalid testBloat boolean: ${typeof rec.testBloat}`);
   }
-  if (
-    !isStringArray(rec.citedConventionIds) ||
-    !isStringArray(rec.humanChecks, 10, 280) ||
-    !isStringArray(rec.reasons, 16, 280)
-  ) {
-    throw new Error("Invalid array field in judge verdict");
+  if (!Array.isArray(rec.citedConventionIds) || !rec.citedConventionIds.every((s) => typeof s === "string")) {
+    throw new Error("Invalid citedConventionIds: expected string[]");
+  }
+  if (rec.citedConventionIds.length > 64 || rec.citedConventionIds.some((s) => s.length > 120)) {
+    throw new Error(
+      `citedConventionIds exceeded bounds (items=${rec.citedConventionIds.length}/64)`
+    );
+  }
+  if (!Array.isArray(rec.humanChecks) || !rec.humanChecks.every((s) => typeof s === "string")) {
+    throw new Error("Invalid humanChecks: expected string[]");
+  }
+  if (!Array.isArray(rec.reasons) || !rec.reasons.every((s) => typeof s === "string")) {
+    throw new Error("Invalid reasons: expected string[]");
   }
 
   return {
     provider: escapePlainText(rec.provider),
     model: escapePlainText(rec.model),
     convTier: rec.convTier,
-    citedConventionIds: rec.citedConventionIds.map((s) => s.trim()),
+    citedConventionIds: rec.citedConventionIds.map((s) => s.trim()).filter(Boolean),
     testTier: rec.testTier,
     testBloat: rec.testBloat,
-    humanChecks: rec.humanChecks.map(escapePlainText).filter(Boolean),
+    humanChecks: rec.humanChecks.slice(0, 10).map(escapePlainText).filter(Boolean),
     blastTier: rec.blastTier,
-    reasons: rec.reasons.map(escapePlainText).filter(Boolean),
+    reasons: rec.reasons.slice(0, 16).map(escapePlainText).filter(Boolean),
   };
 }
 

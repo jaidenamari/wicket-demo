@@ -854,6 +854,66 @@ describe("Trust-Boundary & Engine Regressions", () => {
         ),
         `Expected structured Anthropic 400 error reason, got: ${JSON.stringify(errReceipt.reasons)}`
       );
+
+      // Step 5: Over-long strings (>280 chars) and extra items in reasons/humanChecks clip cleanly without rejecting tier,
+      // while non-string array items fail closed naming the exact broken field, and stop_reason=max_tokens fails closed.
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            stop_reason: "end_turn",
+            content: [
+              { type: "thinking", thinking: "Inspecting layout.css padding properties..." },
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ...lowVerdict,
+                  provider: "anthropic",
+                  model: "claude-opus-5-5",
+                  humanChecks: Array.from({ length: 14 }, (_, i) => `Check ${i}: ` + "h".repeat(340)),
+                  reasons: Array.from({ length: 20 }, (_, i) => `Reason ${i}: ` + "r".repeat(420)),
+                }),
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      const verboseLowReceipt = await routeCandidate({
+        manifest: baseCssManifest,
+        policy,
+        checks: greenChecks,
+        judges: [errJudge],
+      });
+      assert.equal(verboseLowReceipt.ratchetStatus, "evaluated");
+      assert.equal(verboseLowReceipt.finalTier, "low");
+      assert.equal(verboseLowReceipt.clearanceConclusion, "success");
+      assert.equal(verboseLowReceipt.humanChecks.length, 10);
+      assert.ok(verboseLowReceipt.humanChecks.every((c) => c.length <= 280));
+
+      const badReasonsReceipt = await routeCandidate({
+        manifest: baseCssManifest,
+        policy,
+        checks: greenChecks,
+        judges: [() => JSON.stringify({ ...lowVerdict, reasons: [123] })],
+      });
+      assert.equal(badReasonsReceipt.ratchetStatus, "failed_closed");
+      assert.ok(badReasonsReceipt.reasons.some((r) => r.includes("Invalid reasons: expected string[]")));
+
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            stop_reason: "max_tokens",
+            content: [{ type: "text", text: JSON.stringify(lowVerdict) }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      const maxTokReceipt = await routeCandidate({
+        manifest: baseCssManifest,
+        policy,
+        checks: greenChecks,
+        judges: [errJudge],
+      });
+      assert.equal(maxTokReceipt.ratchetStatus, "failed_closed");
+      assert.ok(maxTokReceipt.reasons.some((r) => r.includes("Anthropic response truncated at max_tokens")));
     } finally {
       globalThis.fetch = originalFetch;
     }

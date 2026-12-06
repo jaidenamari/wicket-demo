@@ -29,12 +29,12 @@ export const JUDGE_VERDICT_JSON_SCHEMA = JSON.stringify({
     provider: { type: "string" },
     model: { type: "string" },
     convTier: { type: "string", enum: ["low", "medium", "high"] },
-    citedConventionIds: { type: "array", items: { type: "string" } },
+    citedConventionIds: { type: "array", maxItems: 32, items: { type: "string", maxLength: 80 } },
     testTier: { type: "string", enum: ["low", "medium", "high"] },
     testBloat: { type: "boolean" },
-    humanChecks: { type: "array", items: { type: "string" } },
+    humanChecks: { type: "array", maxItems: 10, items: { type: "string", maxLength: 240 } },
     blastTier: { type: "string", enum: ["low", "medium", "high"] },
-    reasons: { type: "array", items: { type: "string" } },
+    reasons: { type: "array", maxItems: 16, items: { type: "string", maxLength: 240 } },
   },
 });
 
@@ -114,7 +114,7 @@ export function buildJudgeSystemPrompt(
     "2. Test Fit & Anti-Bloat: Apply the repository's declared test obligations below. Set `testBloat: true` (and `testTier` >= 'medium') when mocks mirror implementation without behavioral assertions or `testToCodeRatio` exceeds the touched shape's `maxTestToCodeRatio`. Where property testing stops on stateful workflows (`C_stateful_workflow` / `D_irreversible`), list 1-3 concrete behavioral scenarios a human or integration test must verify in `humanChecks`:",
     obligationsBlock,
     "3. Blast & Reversibility: Grade `blastTier` ('low' | 'medium' | 'high') by realistic failure impact and reversibility (silent mischarge, persistent data corruption, auth/tenant leak, or deploy ordering trap = 'high'; shared runtime disruption with clean revert = 'medium'; isolated reversible presentation/docs = 'low').",
-    'Required JSON schema: {"provider":string,"model":string,"convTier":"low"|"medium"|"high","citedConventionIds":string[],"testTier":"low"|"medium"|"high","testBloat":boolean,"humanChecks":string[],"blastTier":"low"|"medium"|"high","reasons":string[]}',
+    'Required JSON schema (keep each string in `humanChecks` [<=5 items] and `reasons` [<=8 items] concise, <=220 chars): {"provider":string,"model":string,"convTier":"low"|"medium"|"high","citedConventionIds":string[],"testTier":"low"|"medium"|"high","testBloat":boolean,"humanChecks":string[],"blastTier":"low"|"medium"|"high","reasons":string[]}',
   ].join("\n");
 }
 
