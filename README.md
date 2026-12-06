@@ -1,3 +1,5 @@
+<img src="assets/header.svg" width="100%" alt="An old stone wall at night under a waning moon; the small door in its gate stands open and lit">
+
 # Wicket
 
 *The small door cut into a big gate: bounded, verified, reversible changes step straight through the wicket (`Show`), while consequential changes wait for human review (`Ask`).*
