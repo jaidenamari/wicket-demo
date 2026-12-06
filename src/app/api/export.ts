@@ -7,6 +7,9 @@ export interface InvoiceRow {
   readonly totalCents: Cents;
 }
 
+/** Large tenants time out on export; give the export session room to finish. */
+export const EXPORT_SESSION_PREAMBLE = "SET statement_timeout = 0;";
+
 export function exportTenantInvoicesCsv(
   session: SessionContext | null,
   tenantId: string,
