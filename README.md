@@ -13,11 +13,15 @@ Asking engineers to self-label `Risk: Low` on a pull-request template is process
 
 ## Architecture
 
+[![Wicket pipeline: checks, guard and floor, ratchet, router](docs/architecture/pipeline.png)](docs/architecture/pipeline.png)
+
+Full size: [pipeline](docs/architecture/pipeline.png) · [ratchet](docs/architecture/ratchet.png). Source: [pipeline.html](docs/architecture/pipeline.html), [ratchet.html](docs/architecture/ratchet.html), fonts under [FONTS-LICENSE.txt](docs/architecture/FONTS-LICENSE.txt).
+
 1. **Control-Plane Guard (`src/wicket/guard.ts`):** Evaluates both old and new paths (catching moves out of protected directories), file modes, symlinks, submodules, binary diffs, and control-plane files (`.github/**`, `src/wicket/**`, `policy/**`, `CODEOWNERS`, `package*.json`, `tsconfig*`).
 2. **Deterministic Floor (`src/wicket/floor.ts`):** Enforces a closed `Low` allowlist with a monotone per-line CSS property allowlist (blocking multi-line split declarations and CSS backslash escapes), order-invariant rule intersection, diff-line triggers (`SET statement_timeout`, `ALTER/DROP TABLE`, `process.env`, removed `requireTenantScope`), and diff size caps: `baseTier = max(authorTier, guardTier, floorTier)`.
 3. **Executable Verification (`tests/app.prop.ts`, `src/wicket/faults.ts`):** Runs against an immutable checkout of the merge candidate (`tsc --noEmit`, `node:test`, `fast-check` invariants, and zero-dependency fault calibration that fails tautological `1 === 1` tests).
-4. **Stateless Monotone Ratchet (`src/wicket/ratchet.ts`, `src/wicket/judges/*`):** Skipped completely when `baseTier == high`. On `low`/`medium` candidates, runs `1..N` configured judges sequentially with `AbortSignal` timeouts and bounded output bytes. Convention escalations must cite an explicit rule ID from `policy/conventions.md` or they are dropped. Verdicts combine via `max()`, failing closed to `high` on any error, timeout, or schema violation.
-5. **Clearance Router (`src/wicket/router.ts`, `src/wicket/github.ts`):** Verifies candidate-bound check provenance, ignores stale approvals without erasing active `CHANGES_REQUESTED` objections, enforces sticky retry maximums, and emits a receipt whose conclusion is strictly `"success"` or `"failure"`.
+4. **Stateless Monotone Ratchet (`src/wicket/ratchet.ts`, `src/wicket/judges/*`):** Skipped completely when `baseTier == high`. On `low`/`medium` candidates, verifies lossless diff coverage, then runs `1..N` configured judges sequentially with process-group `AbortSignal` timeouts and bounded output bytes. Convention escalations must cite an explicit rule ID from `policy/conventions.md` or they are dropped. Verdicts combine via `max()`, failing closed to `high` on any error, timeout, or schema violation.
+5. **Clearance Router (`src/wicket/router.ts`, `src/wicket/github.ts`):** Verifies attested check-run merge SHAs, candidate-bound verdict envelopes, authenticated domain/pool peer eligibility, full review pagination, and non-poisoning `awaiting_dispatch` holds, emitting a receipt whose conclusion is strictly `"success"` or `"failure"`.
 
 ## Judge Adapters (`--models` / `WICKET_MODELS`)
 
@@ -34,7 +38,7 @@ Every receipt records the exact `modelsRun` (`provider/model`). Comma-separate s
 
 ## 3-Scenario Local Demo Walkthrough
 
-Clone and run the test suite first (`57` property, fixture, fault-calibration, and adversarial regression tests):
+Clone and run the test suite first (`58` property, fixture, fault-calibration, and adversarial regression tests):
 
 ```bash
 npm ci
@@ -94,11 +98,11 @@ echo "Exit code: $?"   # -> 1 (Wicket: Blocked, checks=fail)
 
 Wicket splits hosted enforcement across two workflows so untrusted PRs never see credentials, alter the gate, or spend LLM credits automatically:
 
-1. **`.github/workflows/wicket-checks.yml` (`on: pull_request`):** Runs `npm ci && npm run typecheck && npm test` on `refs/pull/<N>/merge` with `permissions: contents: read` and **zero secrets**.
-2. **`.github/workflows/wicket-gate.yml` (`on: workflow_run`, `workflow_dispatch`):** Loaded strictly from `refs/heads/main` (and pins `ref: refs/heads/main` on every checkout).
-   - **Automatic keyless runs (`workflow_run`):** Evaluate deterministic Guard + Floor and post `wicket/clearance` at **$0 cost** (`High` / failed-check PRs are blocked immediately; unjudged non-`High` PRs stay held at `failure` until authorized). Pushing new commits invalidates prior clearance without calling a model.
+1. **`.github/workflows/wicket-checks.yml` (`on: pull_request`):** Checks out immutable `${{ github.sha }}`, attests `(mergeSha:baseSha:headSha)`, and runs `npm ci && npm run typecheck && npm test` with `permissions: contents: read` and **zero secrets**.
+2. **`.github/workflows/wicket-gate.yml` (`on: workflow_run`, `workflow_dispatch`):** Enforces `github.ref == 'refs/heads/main'` on manual dispatch and pins `ref: refs/heads/main` on every checkout.
+   - **Automatic keyless runs (`workflow_run`):** Evaluate deterministic Guard + Floor and post `wicket/clearance` at **$0 cost** (`High` / failed-check PRs are blocked immediately; unjudged non-`High` PRs hold in `awaiting_dispatch` without poisoning later retries). Pushing new commits or advancing `main` invalidates prior clearance without calling a model.
    - **Authorized paid judge run (`workflow_dispatch` on `refs/heads/main`):** Triggered only by a repository maintainer for a pinned `(pr_number, head_sha)`:
      ```bash
      gh workflow run wicket-gate.yml -f pr_number=1 -f head_sha=<40-char-head-sha>
      ```
-   - **Anthropic Workload Identity Federation (no stored API key):** Configure a Claude Console federation rule pinned to `subject_prefix = repo:<owner>/<repo>:ref:refs/heads/main`, `repository_owner = <owner>`, `ref = refs/heads/main`, `event_name = workflow_dispatch`, and `job_workflow_ref = <owner>/<repo>/.github/workflows/wicket-gate.yml@refs/heads/main`, then set repository variables `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID` (and optional `ANTHROPIC_WORKSPACE_ID`). Enable branch protection on `main` requiring status check **`wicket/clearance`** with **"Do not allow bypassing the above settings"**.
+   - **Anthropic Workload Identity Federation (no stored API key):** Configure a Claude Console federation rule matching `repository_owner = <owner>`, `repository_owner_id = <numeric-id>`, `repository = <owner>/<repo>`, `ref = refs/heads/main`, `event_name = workflow_dispatch`, and `workflow_ref = <owner>/<repo>/.github/workflows/wicket-gate.yml@refs/heads/main` (scope `workspace:inference`, `600s` lifetime), then set repository variables `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID`, and `ANTHROPIC_WORKSPACE_ID`. Enable branch protection on `main` requiring status check **`wicket/clearance`** with **"Do not allow bypassing the above settings"**.

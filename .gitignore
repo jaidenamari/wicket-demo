@@ -3,4 +3,5 @@ node_modules/
 .env*
 tmp/
 dist/
-docs/
+docs/*
+!docs/architecture/
