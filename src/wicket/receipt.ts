@@ -25,6 +25,9 @@ export function formatCheckRunTitle(receipt: ClearanceReceipt): string {
   }
 
   if (receipt.ratchetStatus === "failed_closed") {
+    if (receipt.clearanceConclusion === "success") {
+      return `Cleared — Model ratchet failed closed to high; owner review satisfied (declared=${declared} -> final=${receipt.finalTier})`;
+    }
     return "Hold — Model ratchet failed closed to high (owner review required)";
   }
 
@@ -50,11 +53,15 @@ export function formatCheckRunTitle(receipt: ClearanceReceipt): string {
 export function formatMarkdownReceipt(receipt: ClearanceReceipt): string {
   const heading =
     !receipt.checksAccepted
-      ? "### Wicket: `Blocked` — Application Verification Failed"
+      ? receipt.reasons.includes("CHECKS_NOT_ACCEPTED:failure")
+        ? "### Wicket: `Blocked` — Application Verification Failed"
+        : receipt.reasons.includes("CHECKS_NOT_ACCEPTED:sha_mismatch")
+          ? "### Wicket: `Blocked` — Checks Ran on Outdated Merge Commit"
+          : "### Wicket: `Blocked` — Verification Checks Incomplete or Untrusted"
       : receipt.ratchetStatus === "awaiting_dispatch"
         ? "### Wicket: `Hold` — Awaiting Authorized Model Run"
         : receipt.ratchetStatus === "failed_closed"
-          ? "### Wicket: `Ask` — Model Ratchet Failed Closed (Owner Review Required)"
+          ? `### Wicket: \`Ask\` — Model Ratchet Failed Closed (Owner Review ${receipt.clearanceConclusion === "success" ? "Satisfied" : "Required"})`
           : receipt.lane === "show"
             ? "### Wicket: `Show` — Fast-Lane Clearance"
             : receipt.lane === "ask-peer"

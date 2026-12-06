@@ -1358,6 +1358,54 @@ describe("Trust-Boundary & Engine Regressions", () => {
     assert.match(formatCheckRunTitle(lowReceipt), /^Show — Fast-lane cleared \(declared=low -> final=low\)$/);
     assert.match(formatCheckRunTitle(holdReceipt), /^Hold — Awaiting owner-authorized model run/);
     assert.match(formatMarkdownReceipt(highReceipt), /`declared=low`.*`final=high`/);
+    assert.match(
+      formatMarkdownReceipt(highReceipt),
+      /^### Wicket: `Ask` — Model Ratchet Failed Closed \(Owner Review Required\)/
+    );
+
+    const ownerClearedFailedClosed = await routeCandidate({
+      manifest: { ...baseCssManifest, authorTier: "low" },
+      policy,
+      checks: checksOk,
+      judges: [],
+      ratchetVerdict: failedHigh,
+      reviews: [{ reviewer: "alice", headSha: hSha, state: "APPROVED", isPeer: true, isCodeowner: true }],
+    });
+    assert.equal(ownerClearedFailedClosed.clearanceConclusion, "success");
+    assert.match(
+      formatCheckRunTitle(ownerClearedFailedClosed),
+      /^Cleared — Model ratchet failed closed to high; owner review satisfied \(declared=low -> final=high\)$/
+    );
+    assert.match(
+      formatMarkdownReceipt(ownerClearedFailedClosed),
+      /^### Wicket: `Ask` — Model Ratchet Failed Closed \(Owner Review Satisfied\)/
+    );
+
+    const staleMergeReceipt = await routeCandidate({
+      manifest: { ...baseCssManifest, authorTier: "low" },
+      policy,
+      checks: { ...checksOk, testedSha: "9".repeat(40) },
+      judges: [],
+      ratchetVerdict: evalLow,
+    });
+    assert.equal(formatCheckRunTitle(staleMergeReceipt), "Blocked — Checks ran on an outdated merge commit");
+    assert.match(
+      formatMarkdownReceipt(staleMergeReceipt),
+      /^### Wicket: `Blocked` — Checks Ran on Outdated Merge Commit/
+    );
+
+    const untrustedChecksReceipt = await routeCandidate({
+      manifest: { ...baseCssManifest, authorTier: "low" },
+      policy,
+      checks: { ...checksOk, workflowShaTrusted: false },
+      judges: [],
+      ratchetVerdict: evalLow,
+    });
+    assert.equal(formatCheckRunTitle(untrustedChecksReceipt), "Blocked — Verification checks incomplete or untrusted");
+    assert.match(
+      formatMarkdownReceipt(untrustedChecksReceipt),
+      /^### Wicket: `Blocked` — Verification Checks Incomplete or Untrusted/
+    );
 
     const commentCalls: Array<{ method: string; url: string }> = [];
     let botCommentCreated = false;

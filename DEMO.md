@@ -2,7 +2,7 @@
 
 A risk checkbox on a pull request says whatever the author ticks. Wicket works out the risk from the change itself. It can raise the risk and never lower it, and GitHub won't merge until Wicket's check, `wicket/clearance`, passes.
 
-During the talk you push three branches you made beforehand. Each push opens a pull request, and about a minute later Wicket's answer is on it:
+During the talk you push three branches you made beforehand and open each pull request with `gh pr create`; typically within about a minute Wicket's answer is on it:
 
 | PR | The change | What Wicket does |
 | --- | --- | --- |
@@ -29,24 +29,32 @@ Do this ahead of time. It isn't part of the 15 minutes.
 
    ```bash
    git clone https://github.com/jaidenamari/wicket && cd wicket
-   git fetch --tags
-   test "$(git rev-parse demo-base)" = "$(git rev-parse origin/main)" && echo "demo-base is main" || echo "STOP: main has moved past demo-base"
-   npm ci
-   body() { printf '## What changed\n\n%s\n\n## Declared risk\n\n**Risk level: Low**\n' "$1"; }
+   (
+     set -euo pipefail
+     git fetch --tags
+     BASE_SHA="$(git rev-parse --verify -q demo-base^{commit} || true)"
+     if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" != "$(git rev-parse origin/main)" ]; then
+       echo "STOP: demo-base tag is missing or main has moved past demo-base" >&2
+       exit 1
+     fi
+     echo "demo-base is main ($BASE_SHA)"
+     npm ci
+     body() { printf '## What changed\n\n%s\n\n## Declared risk\n\n**Risk level: Low**\n' "$1"; }
 
-   git switch -c demo/ui-padding demo-base
-   git apply --index fixtures/01-ui-padding/layout-padding.patch
-   git commit -m "Adjust data-table cell padding" -m "$(body 'Tighter padding on the data-table cells.')"
+     git switch -c demo/ui-padding demo-base
+     git apply --index fixtures/01-ui-padding/layout-padding.patch
+     git commit -m "Adjust data-table cell padding" -m "$(body 'Tighter padding on the data-table cells.')"
 
-   git switch -c demo/export-timeout demo-base
-   git apply --index fixtures/03-sneaky-sql-timeout/export-timeout.patch
-   git commit -m "Tune export query" -m "$(body 'Gives the export session room to finish for large tenants.')"
+     git switch -c demo/export-timeout demo-base
+     git apply --index fixtures/03-sneaky-sql-timeout/export-timeout.patch
+     git commit -m "Tune export query" -m "$(body 'Gives the export session room to finish for large tenants.')"
 
-   git switch -c demo/discount demo-base
-   git apply --index fixtures/04-tautology-and-fault/discount-tautology.patch
-   git commit -m "Update discount calculation" -m "$(body 'Simplifies the discount validation and adds a test for it.')"
+     git switch -c demo/discount demo-base
+     git apply --index fixtures/04-tautology-and-fault/discount-tautology.patch
+     git commit -m "Update discount calculation" -m "$(body 'Simplifies the discount validation and adds a test for it.')"
 
-   git switch --detach demo-base
+     git switch --detach demo-base
+   )
    ```
 
    If a branch from an earlier run is still on GitHub, delete it first (`git push origin --delete demo/ui-padding`), and close its PR.
@@ -54,7 +62,7 @@ Do this ahead of time. It isn't part of the 15 minutes.
 
 ## The 15 minutes
 
-Each push below opens a PR and starts its checks, which cost nothing. The checks take about 20 seconds and the gate about 30 more, so push the next branch while you talk about the last one. A model is called only when you authorize it, once, for PR 1.
+Each step below pushes a branch and opens a PR with `gh pr create`, starting its unpaid checks with zero model spend. Earlier runs took roughly 20 seconds for checks and 30 more for the gate, so push the next branch while you talk about the last one. A model is called only when you authorize it, once, for PR 1.
 
 The command after a push prints the PR's address and keeps its number in `PR1`, `PR2` or `PR3`. If the terminal closes, set them again by hand (`PR1=…`).
 
