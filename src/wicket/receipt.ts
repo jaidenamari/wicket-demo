@@ -14,10 +14,15 @@ export function formatMarkdownReceipt(receipt: ClearanceReceipt): string {
           ? "### Wicket: `Ask` (CODEOWNERS / Domain Owner Required)"
           : "### Wicket: `Blocked` (Required Verification Failed)";
 
+  const modelsSuffix =
+    receipt.modelsRun.length > 0
+      ? `, models=${receipt.modelsRun.map((m) => `\`${m}\``).join("+")}`
+      : "";
+
   const lines: string[] = [
     heading,
     `- **Candidate:** \`${receipt.headSha.slice(0, 12)}\` on base \`${receipt.baseSha.slice(0, 12)}\` (merge \`${receipt.mergeCommitSha.slice(0, 12)}\`, policy \`${receipt.policyDigest}\`)`,
-    `- **Ratchet:** \`guard=${receipt.guardTier}\` · \`floor=${receipt.floorTier}\` · \`ratchet=${receipt.effectiveLlmTier ?? receipt.ratchetStatus}\` -> **\`final=${receipt.finalTier}\`** (\`checks=${receipt.checksAccepted ? "pass" : "fail"}\`)`,
+    `- **Ratchet:** \`guard=${receipt.guardTier}\` · \`floor=${receipt.floorTier}\` · \`ratchet=${receipt.effectiveLlmTier ?? receipt.ratchetStatus}\` -> **\`final=${receipt.finalTier}\`** (\`checks=${receipt.checksAccepted ? "pass" : "fail"}\`${modelsSuffix})`,
   ];
 
   if (receipt.citedConventionIds.length > 0 || receipt.matchedRuleIds.length > 0) {

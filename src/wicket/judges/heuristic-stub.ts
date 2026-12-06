@@ -1,13 +1,21 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { maxTier, type JudgeInput, type JudgeRunner, type JudgeVerdict, type Tier } from "../types.ts";
+import {
+  maxTier,
+  type ConfiguredJudge,
+  type JudgeInput,
+  type JudgeRunner,
+  type JudgeVerdict,
+  type Tier,
+} from "../types.ts";
 
 /**
- * Deterministic offline judge adapter (runnable both in-process and via stdin -> stdout subprocess)
- * so demos and local runs inspect conventions, test bloat, and stateful test obligations with zero API keys.
+ * Deterministic offline heuristic adapter (`provider: "wicket-offline"`, runnable in-process or via
+ * stdin -> stdout subprocess) for zero-credential tests and reproducible offline previews.
+ * Explicitly labelled `wicket-offline` so receipts never confuse it with a live LLM judgment.
  */
-export function createHeuristicDemoJudge(modelName = "rule-backed-v1"): JudgeRunner {
-  return (input: JudgeInput): JudgeVerdict => {
+export function createHeuristicDemoJudge(modelName = "heuristic-v1"): JudgeRunner & ConfiguredJudge {
+  const runner: JudgeRunner = (input: JudgeInput): JudgeVerdict => {
     const cited = new Set<string>();
     const humanChecks: string[] = [];
     const reasons: string[] = [];
@@ -42,15 +50,27 @@ export function createHeuristicDemoJudge(modelName = "rule-backed-v1"): JudgeRun
       reasons.push("CONV-05: empty catch block swallows runtime error");
     }
 
-    // Test fit & anti-bloat check
+    // Read maxTestToCodeRatio from policy/test-obligations.json across touched shapes (default 3.0).
+    let maxRatio = 3.0;
+    if (input.testObligations) {
+      const configuredRatios = input.slice.shapes
+        .map((s) => input.testObligations?.[s]?.maxTestToCodeRatio)
+        .filter((n): n is number => typeof n === "number" && Number.isFinite(n));
+      if (configuredRatios.length > 0) {
+        maxRatio = Math.min(...configuredRatios);
+      }
+    }
+
     const testBloat =
       (input.slice.mockSignalCount > 2 &&
         input.slice.mockSignalCount > input.slice.assertionSignalCount) ||
-      (input.slice.prodChangedLines > 0 && input.slice.testToCodeRatio > 3.5);
+      (input.slice.prodChangedLines > 0 && input.slice.testToCodeRatio > maxRatio);
 
     if (testBloat) {
       testTier = maxTier(testTier, "medium");
-      reasons.push("Mock-heavy or >3.5x test:code ratio detected; verify tests assert behavior rather than mock calls");
+      reasons.push(
+        `Mock-heavy or >${maxRatio}x test:code ratio detected; verify tests assert behavior rather than mock calls`
+      );
     }
 
     if (
@@ -65,13 +85,16 @@ export function createHeuristicDemoJudge(modelName = "rule-backed-v1"): JudgeRun
 
     if (input.slice.shapes.includes("D_irreversible")) {
       blastTier = maxTier(blastTier, "high");
-      humanChecks.push(
-        "Verify migration lock/timeout safety and rollback path on N-1 deployment"
-      );
+      const declaredChecks = input.testObligations?.D_irreversible?.requiredHumanChecks;
+      if (declaredChecks && declaredChecks.length > 0) {
+        for (const c of declaredChecks) humanChecks.push(c);
+      } else {
+        humanChecks.push("Verify migration lock/timeout safety and rollback path on N-1 deployment");
+      }
     }
 
     return {
-      provider: "wicket-local",
+      provider: "wicket-offline",
       model: modelName,
       convTier,
       citedConventionIds: Array.from(cited).sort(),
@@ -82,6 +105,12 @@ export function createHeuristicDemoJudge(modelName = "rule-backed-v1"): JudgeRun
       reasons,
     };
   };
+
+  return Object.assign(runner, {
+    provider: "wicket-offline",
+    model: modelName,
+    run: runner,
+  });
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

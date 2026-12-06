@@ -1,5 +1,5 @@
-import { execFileSync } from "node:child_process";
-import type { DiffFile, DiffManifest, FileStatus, Tier } from "./types.ts";
+import { execFileSync, spawnSync } from "node:child_process";
+import type { DiffFile, DiffManifest, Tier } from "./types.ts";
 
 function unquoteGitPath(raw: string): string {
   const s = raw.trim();
@@ -126,6 +126,77 @@ export function extractDeclaredRiskTier(prBody?: string): Tier | undefined {
   return m[1].toLowerCase() as Tier;
 }
 
+function isGitAncestor(repoDir: string, ancestorSha: string, descendantSha: string): boolean {
+  const res = spawnSync("git", ["merge-base", "--is-ancestor", ancestorSha, descendantSha], {
+    cwd: repoDir,
+    stdio: "ignore",
+  });
+  return res.status === 0;
+}
+
+/**
+ * Resolve and cryptographically verify that `mergeCommitSha` is the genuine merge candidate of
+ * `(baseSha, headSha)` — rejecting unrelated commits (such as passing `--merge <baseSha>` when `headSha` differs).
+ */
+export function resolveVerifiedMergeCandidate(options: {
+  repoDir: string;
+  baseSha: string;
+  headSha: string;
+  mergeCommitSha?: string;
+}): { baseSha: string; headSha: string; mergeCommitSha: string; diffTreeSha: string } {
+  const { repoDir } = options;
+  const baseSha = execFileSync("git", ["rev-parse", "--verify", `${options.baseSha}^{commit}`], {
+    cwd: repoDir,
+    encoding: "utf8",
+  }).trim();
+  const headSha = execFileSync("git", ["rev-parse", "--verify", `${options.headSha}^{commit}`], {
+    cwd: repoDir,
+    encoding: "utf8",
+  }).trim();
+
+  if (options.mergeCommitSha !== undefined) {
+    const mergeSha = execFileSync(
+      "git",
+      ["rev-parse", "--verify", `${options.mergeCommitSha}^{commit}`],
+      { cwd: repoDir, encoding: "utf8" }
+    ).trim();
+
+    if (mergeSha === headSha) {
+      if (headSha !== baseSha && !isGitAncestor(repoDir, baseSha, headSha)) {
+        throw new Error(
+          `Invalid --merge commit ${mergeSha}: head ${headSha} is not a fast-forward descendant of base ${baseSha}`
+        );
+      }
+      return { baseSha, headSha, mergeCommitSha: mergeSha, diffTreeSha: mergeSha };
+    }
+
+    // Must be a 2-parent merge commit with parent1 == baseSha and parent2 == headSha.
+    const parentLine = execFileSync("git", ["rev-list", "--parents", "-n", "1", mergeSha], {
+      cwd: repoDir,
+      encoding: "utf8",
+    }).trim();
+    const parts = parentLine.split(/\s+/);
+    if (parts.length !== 3 || parts[1] !== baseSha || parts[2] !== headSha) {
+      throw new Error(
+        `Invalid --merge commit ${mergeSha}: expected merge parents (${baseSha}, ${headSha}), got (${parts.slice(1).join(", ")})`
+      );
+    }
+    return { baseSha, headSha, mergeCommitSha: mergeSha, diffTreeSha: mergeSha };
+  }
+
+  // When --merge is omitted: if headSha is a fast-forward descendant of baseSha, headSha IS the merged state.
+  if (headSha === baseSha || isGitAncestor(repoDir, baseSha, headSha)) {
+    return { baseSha, headSha, mergeCommitSha: headSha, diffTreeSha: headSha };
+  }
+
+  // Diverged branch without an explicit merge commit: compute exact merged tree via `git merge-tree --write-tree`.
+  const treeSha = execFileSync("git", ["merge-tree", "--write-tree", baseSha, headSha], {
+    cwd: repoDir,
+    encoding: "utf8",
+  }).trim();
+  return { baseSha, headSha, mergeCommitSha: headSha, diffTreeSha: treeSha };
+}
+
 export function readGitDiffManifest(options: {
   repoDir: string;
   baseSha: string;
@@ -135,17 +206,31 @@ export function readGitDiffManifest(options: {
   prBody?: string;
   authorTier?: Tier;
 }): DiffManifest {
+  const verified = resolveVerifiedMergeCandidate({
+    repoDir: options.repoDir,
+    baseSha: options.baseSha,
+    headSha: options.headSha,
+    mergeCommitSha: options.mergeCommitSha,
+  });
+
   const patch = execFileSync(
     "git",
-    ["diff", "--find-renames=50%", "--no-ext-diff", "--unified=3", `${options.baseSha}..${options.headSha}`],
+    [
+      "diff",
+      "--find-renames=50%",
+      "--no-ext-diff",
+      "--unified=3",
+      verified.baseSha,
+      verified.diffTreeSha,
+    ],
     { cwd: options.repoDir, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 }
   );
   const files = parseUnifiedDiff(patch);
   const declared = options.authorTier ?? extractDeclaredRiskTier(options.prBody);
   return {
-    baseSha: options.baseSha,
-    headSha: options.headSha,
-    mergeCommitSha: options.mergeCommitSha ?? options.headSha,
+    baseSha: verified.baseSha,
+    headSha: verified.headSha,
+    mergeCommitSha: verified.mergeCommitSha,
     files,
     authorTier: declared,
     prTitle: options.prTitle,

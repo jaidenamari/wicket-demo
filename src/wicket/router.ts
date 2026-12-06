@@ -13,6 +13,7 @@ import {
   type Lane,
   type PolicySet,
   type PriorAttempt,
+  type RatchetVerdict,
   type Tier,
 } from "./types.ts";
 
@@ -46,8 +47,9 @@ function resolveReviewerPool(manifest: DiffManifest, finalTier: Tier, policy: Po
 
 /**
  * Reduce chronological review events on a PR into whether Ask human review requirements are satisfied
- * on the exact current `headSha` (excluding bots, author self-approvals, stale-SHA reviews, and blocking
- * whenever any reviewer's latest effective state is CHANGES_REQUESTED).
+ * on the exact current `headSha` (excluding bots, author self-approvals, ignoring stale-SHA approvals so
+ * they can never overwrite an active objection, and blocking whenever any reviewer's latest effective state
+ * is CHANGES_REQUESTED).
  */
 export function hasValidHumanApproval(options: {
   headSha: string;
@@ -57,7 +59,6 @@ export function hasValidHumanApproval(options: {
   const { headSha, finalTier, reviews } = options;
   if (finalTier === "low") return true;
 
-  // Reduce chronological events to latest non-COMMENTED state per eligible human reviewer.
   const latestByReviewer = new Map<
     string,
     { state: "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"; isCodeowner: boolean }
@@ -66,9 +67,8 @@ export function hasValidHumanApproval(options: {
   for (const rev of reviews) {
     if (rev.isBot || rev.isAuthor) continue;
     if (rev.state === "COMMENTED") continue;
-    // Only approvals on the exact current headSha count; CHANGES_REQUESTED blocks across SHAs until re-reviewed!
+    // Ignore stale approvals from older commits; never let a stale approval overwrite an active CHANGES_REQUESTED!
     if (rev.state === "APPROVED" && rev.headSha !== headSha) {
-      latestByReviewer.set(rev.reviewer, { state: "DISMISSED", isCodeowner: Boolean(rev.isCodeowner) });
       continue;
     }
     latestByReviewer.set(rev.reviewer, {
@@ -94,36 +94,51 @@ export function hasValidHumanApproval(options: {
 }
 
 /**
- * Clearance Router: computes baseTier, invokes Ratchet when baseTier < High, enforces sticky retry maximum,
- * verifies positive Checks evidence, and emits a candidate-bound ClearanceReceipt.
+ * Clearance Router: computes baseTier, invokes Ratchet when baseTier < High (or consumes a pre-evaluated
+ * trusted `ratchetVerdict` from the isolated judge job), enforces sticky retry maximum, verifies candidate-bound
+ * Checks evidence, and emits a candidate-bound ClearanceReceipt.
  */
 export async function routeCandidate(options: {
   manifest: DiffManifest;
   policy: PolicySet;
   checks: ChecksEvidence;
   judges: readonly AnyJudge[];
+  ratchetVerdict?: RatchetVerdict;
   priorAttempts?: readonly PriorAttempt[];
   reviews?: readonly HumanApproval[];
   timeoutMs?: number;
 }): Promise<ClearanceReceipt> {
-  const { manifest, policy, checks, judges, priorAttempts = [], reviews = [], timeoutMs } = options;
+  const {
+    manifest,
+    policy,
+    checks,
+    judges,
+    ratchetVerdict,
+    priorAttempts = [],
+    reviews = [],
+    timeoutMs,
+  } = options;
 
   const guard = evaluateGuard(manifest, policy);
   const floor = evaluateFloor(manifest, guard, policy);
   const slice = buildContextSlice(manifest, policy);
 
-  const ratchet = await evaluateRatchet({
-    input: {
-      policyDigest: policy.policyDigest,
-      baseTier: floor.baseTier,
-      manifest,
-      slice,
-      allowedConventionIds: policy.conventions.map((c) => c.id),
-    },
-    policy,
-    judges,
-    timeoutMs,
-  });
+  const ratchet =
+    ratchetVerdict ??
+    (await evaluateRatchet({
+      input: {
+        policyDigest: policy.policyDigest,
+        baseTier: floor.baseTier,
+        manifest,
+        slice,
+        allowedConventionIds: policy.conventions.map((c) => c.id),
+        conventions: policy.conventions,
+        testObligations: policy.testObligations,
+      },
+      policy,
+      judges,
+      timeoutMs,
+    }));
 
   // Sticky anti-grade-shopping across attempts on the exact same (baseSha, headSha, policyDigest).
   let effectiveLlmTier: Tier | null = ratchet.llmTier;
@@ -142,7 +157,12 @@ export async function routeCandidate(options: {
   const finalTier =
     effectiveLlmTier === null ? floor.baseTier : maxTier(floor.baseTier, effectiveLlmTier);
 
-  const checksAccepted = checks.workflowShaTrusted === true && checks.conclusion === "success";
+  const shaMatchesCandidate =
+    checks.testedSha === undefined || checks.testedSha === manifest.mergeCommitSha;
+  const checksAccepted =
+    checks.workflowShaTrusted === true &&
+    checks.conclusion === "success" &&
+    shaMatchesCandidate;
 
   let lane: Lane;
   if (!checksAccepted) {
@@ -155,7 +175,7 @@ export async function routeCandidate(options: {
     lane = "ask-owner";
   }
 
-  // Failed/missing/untrusted Checks ALWAYS produce failure, even if human CODEOWNERS approved!
+  // Failed/missing/untrusted/mismatched-SHA Checks ALWAYS produce failure, even if human CODEOWNERS approved!
   const askApproved =
     checksAccepted &&
     lane !== "show" &&
@@ -164,12 +184,18 @@ export async function routeCandidate(options: {
   const clearanceConclusion: "success" | "failure" =
     checksAccepted && (lane === "show" || askApproved) ? "success" : "failure";
 
+  const checkFailureTag = !checksAccepted
+    ? !shaMatchesCandidate
+      ? "CHECKS_NOT_ACCEPTED:sha_mismatch"
+      : `CHECKS_NOT_ACCEPTED:${checks.conclusion}`
+    : null;
+
   const reasons = Array.from(
     new Set([
       ...guard.reasons,
       ...floor.reasons,
       ...ratchet.reasons,
-      ...(!checksAccepted ? [`CHECKS_NOT_ACCEPTED:${checks.conclusion}`] : []),
+      ...(checkFailureTag ? [checkFailureTag] : []),
     ])
   ).sort();
 
@@ -186,6 +212,7 @@ export async function routeCandidate(options: {
     currentLlmTier: ratchet.llmTier,
     effectiveLlmTier,
     finalTier,
+    modelsRun: ratchet.modelsRun,
     checksAccepted,
     lane,
     clearanceConclusion,

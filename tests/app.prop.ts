@@ -47,6 +47,17 @@ describe("Sample App Domain Invariants (fast-check property & fuzz suite)", () =
       ),
       { numRuns: 300 }
     );
+
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 50_000_000 }),
+        fc.oneof(fc.integer({ min: -100_000, max: -1 }), fc.integer({ min: 10_001, max: 100_000 })),
+        (subtotal, invalidBps) => {
+          assert.throws(() => applyDiscountBps(subtotal, invalidBps), RangeError);
+        }
+      ),
+      { numRuns: 100 }
+    );
   });
 
   it("DoubleEntryLedger preserves zero net trial balance, idempotency, and tenant isolation", () => {

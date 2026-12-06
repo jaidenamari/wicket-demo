@@ -9,6 +9,62 @@ import {
   type Tier,
 } from "./types.ts";
 
+/**
+ * Strict, per-line monotone CSS subset check for constrained Low stylesheet surfaces.
+ * Rejects CSS backslash escapes (`dis\70 lay`), multi-line split comments/declarations (`display:\nnone;`),
+ * `@`-rules, `url(...)`, and any CSS property not in `allowedProps` (or `--*` custom properties).
+ * Because every added line is checked independently, adding lines can never lower a file's tier.
+ */
+export function isAllowedLowCssLine(line: string, allowedProps: ReadonlySet<string>): boolean {
+  if (line.includes("\\")) return false;
+
+  // Strip well-formed single-line /* ... */ comments; reject unclosed or stray comment delimiters.
+  const withoutComments = line.replace(/\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\//g, " ");
+  if (withoutComments.includes("/*") || withoutComments.includes("*/")) return false;
+
+  const trimmed = withoutComments.trim();
+  if (trimmed === "" || trimmed === "}") return true;
+
+  if (trimmed.includes("@")) return false;
+  if (/\b(url|expression|image-set)\s*\(/i.test(trimmed)) return false;
+
+  // 1. Selector block header ending in `{` (no `;`, no `}`, single trailing `{`).
+  if (
+    /^[a-zA-Z0-9_.\-#\s>+~,:[\]="'()]+\{$/.test(trimmed) &&
+    !trimmed.includes(";") &&
+    !trimmed.includes("}") &&
+    (trimmed.match(/\{/g) ?? []).length === 1
+  ) {
+    return true;
+  }
+
+  const checkPropAndVal = (prop: string, val: string): boolean => {
+    const cleanVal = val.trim();
+    if (cleanVal.length === 0 || /[{}<>\\;]/.test(cleanVal)) return false;
+    if (prop.startsWith("--")) {
+      return /^--[a-zA-Z0-9-]+$/.test(prop);
+    }
+    return allowedProps.has(prop.toLowerCase());
+  };
+
+  // 2. Complete single-line declaration: `property: value;`
+  const declMatch = /^(--[a-zA-Z0-9-]+|[a-zA-Z-]+)\s*:\s*([^;{}]+);$/.exec(trimmed);
+  if (declMatch && declMatch[1] !== undefined && declMatch[2] !== undefined) {
+    return checkPropAndVal(declMatch[1], declMatch[2]);
+  }
+
+  // 3. Complete single-line rule block: `selector { property: value; }`
+  const inlineRuleMatch =
+    /^[a-zA-Z0-9_.\-#\s>+~,:[\]="'()]+\{\s*(--[a-zA-Z0-9-]+|[a-zA-Z-]+)\s*:\s*([^;{}]+);\s*\}$/.exec(
+      trimmed
+    );
+  if (inlineRuleMatch && inlineRuleMatch[1] !== undefined && inlineRuleMatch[2] !== undefined) {
+    return checkPropAndVal(inlineRuleMatch[1], inlineRuleMatch[2]);
+  }
+
+  return false;
+}
+
 function evaluateSingleFileFloor(
   file: DiffFile,
   policy: PolicySet,
@@ -50,19 +106,29 @@ function evaluateSingleFileFloor(
   }
 
   // 2. Check explicit Low allowlist across every path touched by this file entry.
+  //    Combine ALL matching Low rules (order-invariant intersection of constraints).
   for (const norm of normalizedPaths) {
-    const lowMatch = policy.lowAllowlist.find((rule) => matchGlob(norm, rule.pathPattern));
-    if (!lowMatch) {
+    const lowMatches = policy.lowAllowlist.filter((rule) => matchGlob(norm, rule.pathPattern));
+    if (lowMatches.length === 0) {
       fileTier = maxTier(fileTier, "medium");
       matchedRuleIds.add("UNLISTED_PATH_DEFAULT_MEDIUM");
     } else {
-      matchedRuleIds.add(lowMatch.id);
-      if (lowMatch.forbidAddedLinePatterns) {
-        for (const pat of lowMatch.forbidAddedLinePatterns) {
-          const rx = new RegExp(pat, "i");
-          if (file.addedLines.some((line) => rx.test(line))) {
+      for (const lowMatch of lowMatches) {
+        matchedRuleIds.add(lowMatch.id);
+        if (lowMatch.allowedCssProperties) {
+          const allowedSet = new Set(lowMatch.allowedCssProperties.map((p) => p.toLowerCase()));
+          if (file.addedLines.some((line) => !isAllowedLowCssLine(line, allowedSet))) {
             fileTier = maxTier(fileTier, "medium");
-            matchedRuleIds.add(`${lowMatch.id}_FORBIDDEN_CONTENT`);
+            matchedRuleIds.add(`${lowMatch.id}_DISALLOWED_CSS_SYNTAX`);
+          }
+        }
+        if (lowMatch.forbidAddedLinePatterns) {
+          for (const pat of lowMatch.forbidAddedLinePatterns) {
+            const rx = new RegExp(pat, "i");
+            if (file.addedLines.some((line) => rx.test(line))) {
+              fileTier = maxTier(fileTier, "medium");
+              matchedRuleIds.add(`${lowMatch.id}_FORBIDDEN_CONTENT`);
+            }
           }
         }
       }
@@ -88,7 +154,7 @@ function evaluateSingleFileFloor(
 
 /**
  * Deterministic risk floor: closed Low allowlist, all-match max precedence, diff triggers, and LOC thresholds.
- * Monotone under file/line additions and invariant under file reordering.
+ * Monotone under file/line additions and invariant under file and policy-rule reordering.
  */
 export function evaluateFloor(
   manifest: DiffManifest,

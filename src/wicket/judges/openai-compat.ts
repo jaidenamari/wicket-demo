@@ -1,52 +1,68 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { buildJudgeSystemPrompt, buildJudgeUserPayload } from "../prompt.ts";
-import type { JudgeInput, JudgeRunner, JudgeVerdict } from "../types.ts";
+import { readBoundedResponseText } from "../ratchet.ts";
+import type { ConfiguredJudge, JudgeInput, JudgeRunOptions, JudgeRunner, JudgeVerdict } from "../types.ts";
 
 /**
- * Provider-agnostic OpenAI-compatible Chat Completions adapter (`fetch`, zero SDK deps).
- * Works with OpenAI, OpenRouter, DeepSeek, Gemini OpenAI-compat, and local Ollama (`http://localhost:11434/v1`).
+ * Provider-agnostic OpenAI-compatible Chat Completions adapter (`fetch`, zero SDK deps, bounded wire bytes).
+ * Works with DeepSeek (`https://api.deepseek.com/v1`), OpenAI, OpenRouter, and local Ollama (`http://localhost:11434/v1`).
  */
 export function createOpenAiCompatJudge(options?: {
   apiKey?: string;
   model?: string;
   baseUrl?: string;
   providerName?: string;
-}): JudgeRunner {
+  maxResponseBytes?: number;
+}): JudgeRunner & ConfiguredJudge {
   const apiKey = options?.apiKey ?? process.env.OPENAI_API_KEY ?? "";
-  const model = options?.model ?? process.env.OPENAI_MODEL ?? "gpt-5-mini";
+  const model = options?.model ?? process.env.OPENAI_MODEL ?? "gpt-6.1-terra";
   const baseUrl = (options?.baseUrl ?? process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(
     /\/+$/,
     ""
   );
   const providerName = options?.providerName ?? "openai-compat";
+  const maxResponseBytes = options?.maxResponseBytes ?? 65_536;
 
-  return async (input: JudgeInput): Promise<JudgeVerdict> => {
+  const runner: JudgeRunner = async (
+    input: JudgeInput,
+    runOptions?: JudgeRunOptions
+  ): Promise<JudgeVerdict> => {
     const isLocalhost = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\b/.test(baseUrl);
     if (!apiKey && !isLocalhost) {
-      throw new Error("Missing OPENAI_API_KEY");
+      throw new Error(`Missing API key for ${providerName}`);
     }
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (apiKey) headers.authorization = `Bearer ${apiKey}`;
 
     const res = await fetch(`${baseUrl}/chat/completions`, {
       method: "POST",
+      signal: runOptions?.signal,
       headers,
       body: JSON.stringify({
         model,
         temperature: 0,
         response_format: { type: "json_object" },
         messages: [
-          { role: "system", content: buildJudgeSystemPrompt(input.allowedConventionIds) },
+          {
+            role: "system",
+            content: buildJudgeSystemPrompt(
+              input.allowedConventionIds,
+              input.conventions,
+              input.testObligations
+            ),
+          },
           { role: "user", content: buildJudgeUserPayload(input) },
         ],
       }),
     });
 
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       throw new Error(`${providerName} HTTP ${res.status}`);
     }
-    const body = (await res.json()) as {
+    const wireText = await readBoundedResponseText(res, maxResponseBytes, runOptions?.signal);
+    const body = JSON.parse(wireText) as {
       choices?: Array<{ message?: { content?: string } }>;
     };
     const text = body.choices?.[0]?.message?.content?.trim() ?? "";
@@ -57,6 +73,12 @@ export function createOpenAiCompatJudge(options?: {
       model,
     };
   };
+
+  return Object.assign(runner, {
+    provider: providerName,
+    model,
+    run: runner,
+  });
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

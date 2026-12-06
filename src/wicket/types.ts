@@ -63,6 +63,8 @@ export interface LowAllowRule {
   id: string;
   pathPattern: string;
   forbidAddedLinePatterns?: string[];
+  /** Explicit allowlist of CSS property names (plus --* custom properties) on constrained CSS Low surfaces. */
+  allowedCssProperties?: string[];
 }
 
 export interface HighPathRule {
@@ -88,6 +90,24 @@ export interface DomainPool {
   fallback: string[];
 }
 
+export type ChangeShape =
+  | "A_presentation"
+  | "B_pure_logic"
+  | "C_stateful_workflow"
+  | "D_irreversible";
+
+export interface ShapeTestObligation {
+  description: string;
+  paths: string[];
+  expectedAutomated: string[];
+  expectZeroMockBloat?: boolean;
+  maxTestToCodeRatio?: number;
+  requireBehavioralIntegration?: boolean;
+  emitHumanChecklistWhenExternal?: boolean;
+  mandatoryHumanOwnerReview?: boolean;
+  requiredHumanChecks?: string[];
+}
+
 export interface PolicySet {
   policyDigest: string;
   controlPlanePatterns: string[];
@@ -101,6 +121,7 @@ export interface PolicySet {
   conventions: ConventionRule[];
   domains: Record<string, DomainPool>;
   codeownersPools: Record<string, string[]>;
+  testObligations?: Partial<Record<ChangeShape, ShapeTestObligation>>;
 }
 
 export interface GuardVerdict {
@@ -116,12 +137,6 @@ export interface FloorVerdict {
   matchedRuleIds: string[];
   reasons: string[];
 }
-
-export type ChangeShape =
-  | "A_presentation"
-  | "B_pure_logic"
-  | "C_stateful_workflow"
-  | "D_irreversible";
 
 export interface ContextSlice {
   touchedPaths: string[];
@@ -140,6 +155,8 @@ export interface JudgeInput {
   manifest: DiffManifest;
   slice: ContextSlice;
   allowedConventionIds: string[];
+  conventions?: readonly ConventionRule[];
+  testObligations?: Partial<Record<ChangeShape, ShapeTestObligation>>;
 }
 
 export interface JudgeVerdict {
@@ -154,7 +171,14 @@ export interface JudgeVerdict {
   reasons: string[];
 }
 
-export type JudgeRunner = (input: JudgeInput) => Promise<string | JudgeVerdict> | string | JudgeVerdict;
+export interface JudgeRunOptions {
+  signal?: AbortSignal;
+}
+
+export type JudgeRunner = (
+  input: JudgeInput,
+  options?: JudgeRunOptions
+) => Promise<string | JudgeVerdict> | string | JudgeVerdict;
 
 export interface ConfiguredJudge {
   readonly provider: string;
@@ -177,6 +201,8 @@ export interface RatchetVerdict {
 export interface ChecksEvidence {
   workflowShaTrusted: boolean;
   conclusion: "success" | "failure" | "cancelled" | "skipped" | "missing";
+  /** Optional immutable merge candidate SHA that the checks job actually executed. */
+  testedSha?: string;
 }
 
 export interface PriorAttempt {
@@ -210,6 +236,7 @@ export interface ClearanceReceipt {
   currentLlmTier: Tier | null;
   effectiveLlmTier: Tier | null;
   finalTier: Tier;
+  modelsRun: string[];
   checksAccepted: boolean;
   lane: Lane;
   /** Never "neutral" or "skipped" because GitHub treats those as passing required status checks. */

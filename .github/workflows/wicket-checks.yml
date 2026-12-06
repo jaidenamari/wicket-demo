@@ -1,0 +1,30 @@
+name: wicket-checks
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+# Disposable untrusted execution of the merge candidate: contents: read ONLY, zero secrets, no persisted git creds.
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout candidate merge commit without persisting git credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Node 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+      - name: Install candidate dependencies & run tsc + node:test + fast-check + fault calibration
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
