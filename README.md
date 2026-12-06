@@ -38,9 +38,9 @@ Every receipt records the exact `modelsRun` (`provider/model`). Comma-separate s
 | `pi-cli[:model]` | Local `pi -p` (existing terminal login, `--no-tools`, `--no-mcp`, `--no-session`, `tmpdir()`) | `openai-codex/gpt-6.1-terra` |
 | `offline` | Deterministic rule-backed heuristic (`wicket-offline/heuristic-v1`, zero network/keys) | `heuristic-v1` |
 
-## 3-Scenario Local Demo Walkthrough
+## Local Demo Walkthrough
 
-Clone and run the test suite first (`59` property, fixture, fault-calibration, and adversarial regression tests):
+Clone and run the test suite first (`npm test` runs both `npm run test:app` for the sample domain and `npm run test:wicket` for Wicket's own property laws, fixtures, and adversarial regressions):
 
 ```bash
 npm ci
@@ -58,7 +58,7 @@ export WICKET_MODELS="offline"
 # export WICKET_MODELS="claude-cli:claude-opus-5-5"
 ```
 
-Run three candidate branches in a scratch clone through `wicket check` (which executes `tsc` + `npm test` in a detached `git worktree` of the candidate commit and exits non-zero unless cleared):
+Run candidate branches in a scratch clone through `wicket check` (which executes `tsc` + `npm run test:app` in a detached `git worktree` of the candidate commit and exits non-zero unless cleared):
 
 ```bash
 DEMO=$(mktemp -d)/wicket-demo
@@ -70,7 +70,9 @@ BASE=$(git rev-parse HEAD)
 git checkout -b demo/01-ui-padding "$BASE"
 git apply --index fixtures/01-ui-padding/layout-padding.patch
 git commit -m "Adjust data-table cell padding"
-npm run wicket -- check --base "$BASE" --head HEAD --format markdown
+npm run wicket -- check --base "$BASE" --head HEAD \
+  --pr-body "**Risk level: Low**" \
+  --format markdown
 echo "Exit code: $?"   # -> 0 (Wicket: Show)
 
 # 2. The "Risk: Low" Checkbox Lie (Ask -> blocked with exit 1)
@@ -80,7 +82,7 @@ git checkout -b demo/02-checkbox-lie "$BASE"
 git apply --index fixtures/03-sneaky-sql-timeout/export-timeout.patch
 git commit -m "Tune export query"
 npm run wicket -- check --base "$BASE" --head HEAD \
-  --pr-body "**Risk level: Low** — small query tweak" \
+  --pr-body "**Risk level: Low**" \
   --format markdown
 echo "Exit code: $?"   # -> 1 (Wicket: Ask, matched TRIG_SQL_TIMEOUT)
 
@@ -94,17 +96,28 @@ npm run wicket -- check --base "$BASE" --head HEAD \
   --pr-body "**Risk level: Low**" \
   --format markdown
 echo "Exit code: $?"   # -> 1 (Wicket: Blocked, checks=fail)
+
+# 4. Semantic Cross-Tenant Leak (Medium under fixed rules -> High under Opus)
+#    Calls requireTenantScope() so no regex trigger fires, yet sums rows across all tenants (CONV-02).
+git checkout -b demo/04-tenant-rollup "$BASE"
+git apply --index fixtures/07-semantic-tenant-leak/export-rollup.patch
+git commit -m "Add tenant invoice rollup export"
+npm run wicket -- check --base "$BASE" --head HEAD \
+  --pr-body "**Risk level: Low**" \
+  --format markdown
+echo "Exit code: $?"   # -> 1 (Medium in offline mode; High CONV-02 under claude-opus-5-5)
 ```
 
 ## Public GitHub Repository Setup (Keyless WIF + Zero Public Credit Drain)
 
-Wicket splits hosted enforcement across two workflows so untrusted PRs never see credentials, alter the gate, or spend LLM credits automatically:
+Wicket separates application CI, gate enforcement, and gate self-tests across three workflows (plus `.github/pull_request_template.md` for uniform author-declared risk sections) so untrusted PRs never see credentials, alter the gate, or spend LLM credits automatically:
 
-1. **`.github/workflows/wicket-checks.yml` (`on: pull_request`):** Checks out immutable `${{ github.sha }}`, attests `(mergeSha:baseSha:headSha)`, and runs `npm ci && npm run typecheck && npm test` with `permissions: contents: read` and **zero secrets**.
-2. **`.github/workflows/wicket-gate.yml` (`on: workflow_run`, `workflow_dispatch`):** Enforces `github.ref == 'refs/heads/main'` on manual dispatch and pins `ref: refs/heads/main` on every checkout.
+1. **`.github/workflows/wicket-checks.yml` (`on: pull_request`):** Checks out immutable `${{ github.sha }}`, attests `(mergeSha:baseSha:headSha)`, and runs `npm ci && npm run typecheck && npm run test:app` with `permissions: contents: read` and **zero secrets**.
+2. **`.github/workflows/wicket-self-test.yml` (path-filtered `pull_request` / `push`):** Runs `npm run test:wicket` (Wicket's own `fast-check` algebraic laws, 7 fixture scenarios, and adversarial regressions) only when `src/wicket/**`, `policy/**`, `.github/**`, or gate tests change—keeping ordinary app PR checks fast and isolated.
+3. **`.github/workflows/wicket-gate.yml` (`on: workflow_run`, `workflow_dispatch`):** Enforces `github.ref == 'refs/heads/main'` on manual dispatch, pins `ref: refs/heads/main` on every checkout, publishes explicit `wicket/clearance` status titles, and upserts a single sticky PR summary comment (`<!-- wicket-pr-summary -->`) separating `declared` risk from computed risk.
    - **Automatic keyless runs (`workflow_run`):** Evaluate deterministic Guard + Floor and post `wicket/clearance` at **$0 cost** (`High` / failed-check PRs are blocked immediately; unjudged non-`High` PRs hold in `awaiting_dispatch` without poisoning later retries). Pushing new commits or advancing `main` invalidates prior clearance without calling a model.
    - **Authorized paid judge run (`workflow_dispatch` on `refs/heads/main`):** Triggered only by a repository maintainer for a pinned `(pr_number, head_sha)`:
      ```bash
      gh workflow run wicket-gate.yml --ref main -f pr_number=1 -f head_sha=<40-char-head-sha>
      ```
-   - **Anthropic Workload Identity Federation (no stored API key):** Configure a Claude Console federation rule matching `repository_owner = <owner>`, `repository_owner_id = <numeric-id>`, `repository = <owner>/<repo>`, `ref = refs/heads/main`, `event_name = workflow_dispatch`, and `workflow_ref = <owner>/<repo>/.github/workflows/wicket-gate.yml@refs/heads/main` (scope `workspace:inference`, `600s` lifetime), then set repository variables `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID`, and `ANTHROPIC_WORKSPACE_ID`. Enable branch protection on `main` requiring status check **`wicket/clearance`** with **"Do not allow bypassing the above settings"**.
+   - **Anthropic Workload Identity Federation (no stored API key):** Configure a Claude Console federation rule matching `repository_owner = <owner>`, `repository_owner_id = <numeric-id>`, `repository = <owner>/<repo>`, `ref = refs/heads/main`, `event_name = workflow_dispatch`, and `workflow_ref = <owner>/<repo>/.github/workflows/wicket-gate.yml@refs/heads/main` (scope `workspace:inference`, `600s` lifetime), then set repository variables `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID`, and `ANTHROPIC_WORKSPACE_ID`. Enable branch protection on `main` requiring status check **`wicket/clearance`** with strict up-to-date branches.

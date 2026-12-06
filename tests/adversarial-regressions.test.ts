@@ -19,11 +19,16 @@ import {
   extractRawMarkerPayload,
   fetchGitHubChecksEvidence,
   fetchGitHubReviewsAndPriors,
+  formatCheckRunTitle,
+  formatMarkdownReceipt,
   hasValidHumanApproval,
   loadPolicyFromDir,
   parseUnifiedDiff,
+  resolveRequiredApprovalPools,
   resolveVerifiedMergeCandidate,
   routeCandidate,
+  serializePriorAttemptRecord,
+  upsertGitHubPrComment,
   type ChecksEvidence,
   type ClearanceReceipt,
   type DiffManifest,
@@ -1120,5 +1125,283 @@ describe("Trust-Boundary & Engine Regressions", () => {
       if (prevCommitterDate === undefined) delete process.env.GIT_COMMITTER_DATE;
       else process.env.GIT_COMMITTER_DATE = prevCommitterDate;
     }
+  });
+
+  it("preserves High across queued/cancelled attestations without waiving unattested Low caches, enforces core-maintainers on mixed known/unlisted diffs, and upserts Bot-only sticky PR comments", async (t) => {
+    const originalFetch = globalThis.fetch;
+    t.after(() => {
+      globalThis.fetch = originalFetch;
+    });
+
+    const bSha = "1".repeat(40);
+    const hSha = "2".repeat(40);
+    const mSha = "3".repeat(40);
+    const checksOk: ChecksEvidence = {
+      workflowShaTrusted: true,
+      conclusion: "success",
+      testedSha: mSha,
+      testedBaseSha: bSha,
+      testedHeadSha: hSha,
+    };
+
+    const evalLow: RatchetVerdict = {
+      status: "evaluated",
+      llmTier: "low",
+      modelsRun: ["anthropic/claude-opus-5-5"],
+      citedConventionIds: [],
+      testBloat: false,
+      humanChecks: [],
+      reasons: [],
+      baseSha: bSha,
+      headSha: hSha,
+      mergeCommitSha: mSha,
+      policyDigest: policy.policyDigest,
+      baseTier: "low",
+    };
+    const failedHigh: RatchetVerdict = {
+      ...evalLow,
+      status: "failed_closed",
+      llmTier: "high",
+      modelsRun: [],
+      reasons: ["RATCHET_FAIL_CLOSED:fixture_failure"],
+    };
+
+    // 1. Queued, cancelled, and mid-publish cancelled gate runs all preserve High against subsequent Low
+    const highReceipt = await routeCandidate({
+      manifest: { ...baseCssManifest, authorTier: "low" },
+      policy,
+      checks: checksOk,
+      judges: [],
+      ratchetVerdict: failedHigh,
+    });
+    const highSummary = embedPriorAttemptMarker("", highReceipt, failedHigh);
+    const highDigest = serializePriorAttemptRecord(highReceipt, failedHigh).markerDigest;
+    assert.equal(highDigest.length, 64, "markerDigest must be full 64-hex SHA-256");
+
+    for (const state of ["completed", "queued", "cancelled", "cancelled_before_jobs"] as const) {
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.includes("/reviews?")) return Response.json([]);
+        if (u.includes("/check-runs?")) {
+          return Response.json({
+            check_runs: [
+              {
+                name: "wicket/clearance",
+                app: { slug: "github-actions" },
+                external_id: "wicket-gate:101",
+                output: { summary: highSummary },
+              },
+            ],
+          });
+        }
+        if (u.endsWith("/actions/runs/101")) {
+          return Response.json({
+            path: ".github/workflows/wicket-gate.yml",
+            head_branch: "main",
+            status: state === "queued" ? "in_progress" : "completed",
+            conclusion: state === "cancelled" || state === "cancelled_before_jobs" ? "cancelled" : "failure",
+          });
+        }
+        if (u.includes("/actions/runs/101/jobs?")) {
+          if (state === "cancelled_before_jobs") return Response.json({ jobs: [] });
+          return Response.json({
+            jobs: [
+              {
+                name: `wicket-attest (${highDigest})`,
+                status: state === "queued" ? "queued" : "completed",
+                conclusion: state === "completed" ? "success" : state === "cancelled" ? "cancelled" : null,
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected URL ${u}`);
+      };
+
+      const history = await fetchGitHubReviewsAndPriors({
+        apiBase: "https://fixture.invalid",
+        repo: "fixture/repo",
+        prNumber: 1,
+        headSha: hSha,
+        authorLogin: "author",
+        policy,
+        token: "fake",
+      });
+      assert.equal(history.priorAttempts.length, 1, `High history must be retained for state=${state}`);
+      const afterLow = await routeCandidate({
+        manifest: { ...baseCssManifest, authorTier: "low" },
+        policy,
+        checks: checksOk,
+        judges: [],
+        ratchetVerdict: evalLow,
+        priorAttempts: history.priorAttempts,
+      });
+      assert.equal(afterLow.finalTier, "high", `Subsequent Low must remain High for state=${state}`);
+      assert.equal(afterLow.clearanceConclusion, "failure", `Clearance must fail for state=${state}`);
+    }
+
+    // Cancelled Low run must NOT grant cached `ratchetVerdict` reuse; cancelled neutral hold stays neutral
+    const lowReceipt = await routeCandidate({
+      manifest: { ...baseCssManifest, authorTier: "low" },
+      policy,
+      checks: checksOk,
+      judges: [],
+      ratchetVerdict: evalLow,
+    });
+    const lowSummary = embedPriorAttemptMarker("", lowReceipt, evalLow);
+    const lowDigest = serializePriorAttemptRecord(lowReceipt, evalLow).markerDigest;
+
+    const holdReceipt = await routeCandidate({
+      manifest: { ...baseCssManifest, authorTier: "low" },
+      policy,
+      checks: checksOk,
+      judges: [],
+      ratchetVerdict: { ...evalLow, status: "awaiting_dispatch", llmTier: null, modelsRun: [] },
+    });
+    const holdSummary = embedPriorAttemptMarker("", holdReceipt);
+    const holdDigest = serializePriorAttemptRecord(holdReceipt).markerDigest;
+
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("/reviews?")) return Response.json([]);
+      if (u.includes("/check-runs?")) {
+        return Response.json({
+          check_runs: [
+            { name: "wicket/clearance", app: { slug: "github-actions" }, external_id: "wicket-gate:201", output: { summary: lowSummary } },
+            { name: "wicket/clearance", app: { slug: "github-actions" }, external_id: "wicket-gate:202", output: { summary: holdSummary } },
+          ],
+        });
+      }
+      if (u.endsWith("/actions/runs/201") || u.endsWith("/actions/runs/202")) {
+        return Response.json({ path: ".github/workflows/wicket-gate.yml", head_branch: "main", status: "completed", conclusion: "cancelled" });
+      }
+      if (u.includes("/actions/runs/201/jobs?")) {
+        return Response.json({ jobs: [{ name: `wicket-attest (${lowDigest})`, status: "completed", conclusion: "cancelled" }] });
+      }
+      if (u.includes("/actions/runs/202/jobs?")) {
+        return Response.json({ jobs: [{ name: `wicket-attest (${holdDigest})`, status: "completed", conclusion: "cancelled" }] });
+      }
+      throw new Error(`Unexpected URL ${u}`);
+    };
+    const cancelledLowAndHold = await fetchGitHubReviewsAndPriors({
+      apiBase: "https://fixture.invalid",
+      repo: "fixture/repo",
+      prNumber: 1,
+      headSha: hSha,
+      authorLogin: "author",
+      policy,
+      token: "fake",
+    });
+    assert.ok(
+      cancelledLowAndHold.priorAttempts.every((p) => p.ratchetVerdict === undefined),
+      "Cancelled runs must never supply a cached ratchetVerdict"
+    );
+    const clearAfterCancelledHold = await routeCandidate({
+      manifest: { ...baseCssManifest, authorTier: "low" },
+      policy,
+      checks: checksOk,
+      judges: [],
+      ratchetVerdict: evalLow,
+      priorAttempts: cancelledLowAndHold.priorAttempts,
+    });
+    assert.equal(clearAfterCancelledHold.finalTier, "low");
+    assert.equal(clearAfterCancelledHold.clearanceConclusion, "success");
+
+    // 2. Mixed known (`src/app/billing/charge.ts`) + unlisted (`src/custom/unlisted.ts`) requires core-maintainers too
+    const makeFile = (p: string) => ({
+      oldPath: p,
+      newPath: p,
+      status: "modified" as const,
+      oldMode: "100644",
+      newMode: "100644",
+      addedLines: ["export const flag = true;"],
+      removedLines: [],
+      addedCount: 1,
+      removedCount: 0,
+    });
+    const billingOnly: DiffManifest = { ...baseCssManifest, files: [makeFile("src/app/billing/charge.ts")] };
+    const mixedManifest: DiffManifest = {
+      ...baseCssManifest,
+      files: [makeFile("src/app/billing/charge.ts"), makeFile("src/custom/unlisted.ts")],
+    };
+
+    const knownCarol = await routeCandidate({
+      manifest: billingOnly,
+      policy,
+      checks: checksOk,
+      judges: [],
+      reviews: [{ reviewer: "carol", headSha: hSha, state: "APPROVED", isPeer: true, isCodeowner: true }],
+    });
+    assert.equal(knownCarol.clearanceConclusion, "success");
+
+    const mixedPools = resolveRequiredApprovalPools(mixedManifest, "high", policy);
+    assert.equal(mixedPools.length, 2, "Mixed billing + unlisted must require both core-maintainers and billing owners");
+
+    const mixedCarolAlone = await routeCandidate({
+      manifest: mixedManifest,
+      policy,
+      checks: checksOk,
+      judges: [],
+      reviews: [{ reviewer: "carol", headSha: hSha, state: "APPROVED", isPeer: true, isCodeowner: true }],
+    });
+    assert.equal(mixedCarolAlone.clearanceConclusion, "failure", "Carol is not in core-maintainers and cannot clear unlisted surface");
+
+    const mixedAlice = await routeCandidate({
+      manifest: mixedManifest,
+      policy,
+      checks: checksOk,
+      judges: [],
+      reviews: [{ reviewer: "alice", headSha: hSha, state: "APPROVED", isPeer: true, isCodeowner: true }],
+    });
+    assert.equal(mixedAlice.clearanceConclusion, "success", "Alice satisfies both core-maintainers and billing");
+
+    // 3. Check-run titles, declared vs computed formatting, and Bot-only sticky PR comment upsert
+    assert.match(formatCheckRunTitle(lowReceipt), /^Show — Fast-lane cleared \(declared=low -> final=low\)$/);
+    assert.match(formatCheckRunTitle(holdReceipt), /^Hold — Awaiting owner-authorized model run/);
+    assert.match(formatMarkdownReceipt(highReceipt), /`declared=low`.*`final=high`/);
+
+    const commentCalls: Array<{ method: string; url: string }> = [];
+    let botCommentCreated = false;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? "GET";
+      commentCalls.push({ method, url: u });
+      if (method === "GET" && u.includes("/issues/7/comments")) {
+        return Response.json([
+          { id: 50, user: { login: "mallory", type: "User" }, body: "<!-- wicket-pr-summary --> spoof" },
+          ...(botCommentCreated
+            ? [{ id: 99, user: { login: "github-actions[bot]", type: "Bot" }, body: "<!-- wicket-pr-summary -->\nold" }]
+            : []),
+        ]);
+      }
+      if (method === "POST") {
+        botCommentCreated = true;
+        return Response.json({ id: 99 });
+      }
+      if (method === "PATCH") {
+        return Response.json({ id: 99 });
+      }
+      throw new Error(`Unexpected ${method} ${u}`);
+    };
+
+    await upsertGitHubPrComment({
+      apiBase: "https://fixture.invalid",
+      repo: "fixture/repo",
+      prNumber: 7,
+      receipt: holdReceipt,
+      token: "fake",
+    });
+    await upsertGitHubPrComment({
+      apiBase: "https://fixture.invalid",
+      repo: "fixture/repo",
+      prNumber: 7,
+      receipt: lowReceipt,
+      token: "fake",
+    });
+
+    assert.equal(commentCalls.filter((c) => c.method === "POST").length, 1, "First run must POST new Bot comment (ignoring User spoof)");
+    assert.ok(
+      commentCalls.some((c) => c.method === "PATCH" && c.url.endsWith("/issues/comments/99")),
+      "Second run must PATCH existing Bot comment 99 in place"
+    );
   });
 });

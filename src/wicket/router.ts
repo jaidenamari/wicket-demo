@@ -44,15 +44,27 @@ export function resolveRequiredApprovalPools(
     .filter((p): p is string => p !== null);
 
   const pools: Array<ReadonlySet<string>> = [];
+  const domainEntries = Object.values(policy.domains);
 
+  const hasInvalidPath = manifest.files.some(
+    (f) =>
+      (f.oldPath !== null && normalizeRepoPath(f.oldPath) === null) ||
+      (f.newPath !== null && normalizeRepoPath(f.newPath) === null)
+  );
   const touchesControlPlane = normPaths.some((p) =>
     policy.controlPlanePatterns.some((pat) => matchGlob(p, pat))
   );
-  if (touchesControlPlane && coreMaintainers.length > 0) {
+  const touchesUnlistedSurface = normPaths.some(
+    (p) =>
+      !policy.controlPlanePatterns.some((pat) => matchGlob(p, pat)) &&
+      !domainEntries.some((d) => d.paths.some((pat) => matchGlob(p, pat)))
+  );
+
+  if ((touchesControlPlane || touchesUnlistedSurface || hasInvalidPath) && coreMaintainers.length > 0) {
     pools.push(new Set(coreMaintainers));
   }
 
-  for (const domain of Object.values(policy.domains)) {
+  for (const domain of domainEntries) {
     if (normPaths.some((p) => domain.paths.some((pat) => matchGlob(p, pat)))) {
       if (finalTier === "medium") {
         const peerPool = new Set<string>(domain.peers);
@@ -369,6 +381,7 @@ export async function routeCandidate(options: {
     headSha: manifest.headSha,
     mergeCommitSha: manifest.mergeCommitSha,
     policyDigest: policy.policyDigest,
+    authorTier: manifest.authorTier ?? null,
     guardTier: guard.guardTier,
     floorTier: floor.floorTier,
     baseTier: floor.baseTier,

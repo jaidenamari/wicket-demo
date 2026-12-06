@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { matchGlob, normalizeRepoPath } from "./glob.ts";
 import { parseRatchetVerdict, readBoundedResponseText } from "./ratchet.ts";
-import { formatMarkdownReceipt } from "./receipt.ts";
+import { formatCheckRunTitle, formatMarkdownReceipt } from "./receipt.ts";
 import {
   isTier,
   type ChecksEvidence,
@@ -15,13 +15,14 @@ import {
 
 const RECEIPT_MARKER_PREFIX = "<!-- wicket-prior-attempt:";
 const RECEIPT_MARKER_SUFFIX = "-->";
+const PR_SUMMARY_COMMENT_MARKER = "<!-- wicket-pr-summary -->";
 const CHECKS_JOB_ATTESTATION_RX = /^wicket-checks \(([0-9a-f]{40}):([0-9a-f]{40}):([0-9a-f]{40})\)$/;
-const GATE_ATTEST_JOB_RX = /^wicket-attest \(([0-9a-f]{32})\)$/;
+const GATE_ATTEST_JOB_RX = /^wicket-(?:publish|attest) \(([0-9a-f]{32,64})\)$/;
 const GATE_EXTERNAL_ID_RX = /^wicket-gate:(\d+)$/;
 const MAX_PAGINATION_PAGES = 20;
 
 export function computeMarkerDigest(rawRecordJson: string): string {
-  return createHash("sha256").update(rawRecordJson, "utf8").digest("hex").slice(0, 32);
+  return createHash("sha256").update(rawRecordJson, "utf8").digest("hex");
 }
 
 /**
@@ -52,8 +53,6 @@ export function serializePriorAttemptRecord(
   receipt: ClearanceReceipt,
   evaluatedRatchet?: RatchetVerdict
 ): { rawJson: string; markerDigest: string } {
-  // Preserve `receipt.effectiveLlmTier`: on an initial unpaid hold (`priorAttempts: []`) it is `null`,
-  // while on an unpaid refresh that inherited a prior `high` it remains `"high"` so inherited escalations survive!
   const record: StoredAttemptRecord = {
     baseSha: receipt.baseSha,
     headSha: receipt.headSha,
@@ -147,7 +146,7 @@ function parseNextLinkHeader(linkHeader: string | null): string | null {
 async function githubRequestWithHeaders<T>(options: {
   url: string;
   token: string;
-  method?: "GET" | "POST";
+  method?: "GET" | "POST" | "PATCH";
   body?: unknown;
 }): Promise<{ data: T; link: string | null }> {
   const res = await fetch(options.url, {
@@ -366,14 +365,23 @@ export async function fetchGitHubChecksEvidence(options: {
   };
 }
 
+interface GateRunAttestationInfo {
+  isTrustedGateWorkflow: boolean;
+  runCompleted: boolean;
+  runCancelled: boolean;
+  completedDigests: ReadonlySet<string>;
+  scheduledDigests: ReadonlySet<string>;
+}
+
 /**
  * Retrieve complete chronological PR reviews and verified prior `wicket/clearance` records (`filter=all`).
  * - Any HTTP/network outage during provenance lookup (`503`, `500`, etc.) throws rather than silently dropping
  *   prior High history!
- * - Check-run records are accepted ONLY when `app.slug === "github-actions"`, the referenced `wicket-gate:<runId>`
- *   is `.github/workflows/wicket-gate.yml` on `main`, AND `runId`'s own `/jobs` contains `wicket-attest (<sha256>)`
- *   matching the exact SHA-256 digest of that check-run's marker payload (preventing another Actions workflow
- *   from borrowing a real `wicket-gate:<runId>` `external_id`!).
+ * - Completed `wicket-attest`/`wicket-publish` digests admit full cached records.
+ * - Queued or cancelled run-owned attestations NEVER waive a check (`ratchetVerdict` omitted), while preserving
+ *   any recorded escalation (`llmTier` / indeterminate High hold) so cancelling between publication and attestation
+ *   cannot erase a real High!
+ * - Unattested digests from another workflow borrowing `external_id: wicket-gate:<runId>` are rejected.
  */
 export async function fetchGitHubReviewsAndPriors(options: {
   apiBase?: string;
@@ -448,8 +456,9 @@ export async function fetchGitHubReviewsAndPriors(options: {
       }>,
   });
 
-  const attestedDigestsByRunId = new Map<string, ReadonlySet<string> | null>();
-  const trustedSummaries: string[] = [];
+  const runCache = new Map<string, GateRunAttestationInfo>();
+  const verifiedSummaries: string[] = [];
+  const escalationOnlySummaries: string[] = [];
 
   for (const cr of checkRuns) {
     if (cr.name !== "wicket/clearance" && cr.name !== undefined) continue;
@@ -461,12 +470,13 @@ export async function fetchGitHubReviewsAndPriors(options: {
     if (!rawMarker) continue;
 
     const runId = extMatch[1];
-    let runDigests = attestedDigestsByRunId.get(runId);
-    if (runDigests === undefined) {
-      // Do NOT catch HTTP/network errors here: indeterminate provenance lookup (e.g. 503) MUST fail closed!
+    let info = runCache.get(runId);
+    if (info === undefined) {
       const { data: runInfo } = await githubRequestWithHeaders<{
         path?: string;
         head_branch?: string;
+        status?: string;
+        conclusion?: string | null;
       }>({
         url: `${apiBase}/repos/${options.repo}/actions/runs/${runId}`,
         token: options.token,
@@ -476,7 +486,13 @@ export async function fetchGitHubReviewsAndPriors(options: {
         runInfo.path !== ".github/workflows/wicket-gate.yml" ||
         runInfo.head_branch !== "main"
       ) {
-        runDigests = null;
+        info = {
+          isTrustedGateWorkflow: false,
+          runCompleted: true,
+          runCancelled: false,
+          completedDigests: new Set(),
+          scheduledDigests: new Set(),
+        };
       } else {
         const jobs = await githubFetchPaginatedItems<{
           name?: string;
@@ -492,27 +508,62 @@ export async function fetchGitHubReviewsAndPriors(options: {
               conclusion?: string | null;
             }>,
         });
-        const digests = new Set<string>();
+        const completedDigests = new Set<string>();
+        const scheduledDigests = new Set<string>();
         for (const j of jobs) {
-          if (j.status !== "completed" || j.conclusion !== "success" || typeof j.name !== "string") {
-            continue;
-          }
+          if (typeof j.name !== "string") continue;
           const m = GATE_ATTEST_JOB_RX.exec(j.name);
-          if (m?.[1]) digests.add(m[1]);
+          if (!m?.[1]) continue;
+          scheduledDigests.add(m[1]);
+          if (j.status === "completed" && j.conclusion === "success") {
+            completedDigests.add(m[1]);
+          }
         }
-        runDigests = digests;
+        info = {
+          isTrustedGateWorkflow: true,
+          runCompleted: runInfo.status === undefined || runInfo.status === "completed",
+          runCancelled: runInfo.conclusion === "cancelled",
+          completedDigests,
+          scheduledDigests,
+        };
       }
-      attestedDigestsByRunId.set(runId, runDigests);
+      runCache.set(runId, info);
     }
 
-    if (runDigests !== null && runDigests.has(computeMarkerDigest(rawMarker))) {
-      trustedSummaries.push(summary);
+    if (!info.isTrustedGateWorkflow) continue;
+
+    const fullDigest = computeMarkerDigest(rawMarker);
+    const shortDigest = fullDigest.slice(0, 32);
+
+    if (info.completedDigests.has(fullDigest) || info.completedDigests.has(shortDigest)) {
+      verifiedSummaries.push(summary);
+    } else if (
+      info.scheduledDigests.has(fullDigest) ||
+      info.scheduledDigests.has(shortDigest) ||
+      ((!info.runCompleted || info.runCancelled) &&
+        info.scheduledDigests.size === 0 &&
+        info.completedDigests.size === 0)
+    ) {
+      // Attestation job was scheduled (or gate run was cancelled mid-publish before job scheduling):
+      // preserve upward risk escalation (`llmTier`), never grant cached Low `ratchetVerdict` reuse!
+      escalationOnlySummaries.push(summary);
     }
+  }
+
+  const priorAttempts = extractPriorAttemptsFromSummaries(verifiedSummaries);
+  for (const esc of extractPriorAttemptsFromSummaries(escalationOnlySummaries)) {
+    priorAttempts.push({
+      baseSha: esc.baseSha,
+      headSha: esc.headSha,
+      ...(esc.mergeCommitSha ? { mergeCommitSha: esc.mergeCommitSha } : {}),
+      policyDigest: esc.policyDigest,
+      llmTier: esc.llmTier,
+    });
   }
 
   return {
     reviews,
-    priorAttempts: extractPriorAttemptsFromSummaries(trustedSummaries),
+    priorAttempts,
   };
 }
 
@@ -545,11 +596,64 @@ export async function publishGitHubClearanceCheck(options: {
       status: "completed",
       conclusion: options.receipt.clearanceConclusion,
       output: {
-        title: `Wicket: ${options.receipt.lane} (final=${options.receipt.finalTier})`,
+        title: formatCheckRunTitle(options.receipt),
         summary: summaryWithMarker,
       },
     },
   });
 
   return { markerDigest };
+}
+
+/**
+ * Upsert a single formatted sticky Wicket summary comment on the PR conversation timeline
+ * (`<!-- wicket-pr-summary -->`) so reviewers and presenters see the structured verdict without
+ * clicking into nested Actions logs, and reruns update in place rather than spamming comments.
+ */
+export async function upsertGitHubPrComment(options: {
+  apiBase?: string;
+  repo: string;
+  prNumber: number;
+  receipt: ClearanceReceipt;
+  token: string;
+}): Promise<void> {
+  const apiBase = (options.apiBase ?? "https://api.github.com").replace(/\/+$/, "");
+  const body = `${PR_SUMMARY_COMMENT_MARKER}\n${formatMarkdownReceipt(options.receipt)}`;
+
+  const comments = await githubFetchPaginatedItems<{
+    id?: number;
+    body?: string | null;
+    user?: { login?: string; type?: string };
+  }>({
+    initialUrl: `${apiBase}/repos/${options.repo}/issues/${options.prNumber}/comments?per_page=100`,
+    token: options.token,
+    extract: (d) =>
+      Array.isArray(d)
+        ? (d as Array<{ id?: number; body?: string | null; user?: { login?: string; type?: string } }>)
+        : [],
+  });
+
+  const existing = comments.find(
+    (c) =>
+      typeof c.id === "number" &&
+      c.user?.type === "Bot" &&
+      typeof c.body === "string" &&
+      c.body.includes(PR_SUMMARY_COMMENT_MARKER)
+  );
+
+  if (existing && typeof existing.id === "number") {
+    await githubRequestWithHeaders({
+      url: `${apiBase}/repos/${options.repo}/issues/comments/${existing.id}`,
+      method: "PATCH",
+      token: options.token,
+      body: { body },
+    });
+  } else {
+    await githubRequestWithHeaders({
+      url: `${apiBase}/repos/${options.repo}/issues/${options.prNumber}/comments`,
+      method: "POST",
+      token: options.token,
+      body: { body },
+    });
+  }
 }

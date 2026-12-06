@@ -250,6 +250,7 @@ export interface ClearanceReceipt {
   headSha: string;
   mergeCommitSha: string;
   policyDigest: string;
+  authorTier: Tier | null;
   guardTier: Tier;
   floorTier: Tier;
   baseTier: Tier;

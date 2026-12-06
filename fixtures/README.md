@@ -1,6 +1,6 @@
 # Fixtures
 
-Six end-to-end pull-request scenarios exercised by `tests/fixtures.test.ts` through `routeCandidate` against the repository's `policy/` rules.
+Seven end-to-end pull-request scenarios exercised by `tests/fixtures.test.ts` through `routeCandidate` against the repository's `policy/` rules.
 
 Each numbered directory holds real `git diff` patches. `cases.json` names the base commit (`baseSha`) they apply to and lists the cases built from them:
 

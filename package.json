@@ -15,7 +15,9 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test 'tests/**/*.test.ts' 'tests/**/*.prop.ts'",
+    "test:app": "sh -c 'EXTRA=\"\"; for f in tests/*.test.ts; do case \"$f\" in tests/faults.test.ts|tests/fixtures.test.ts|tests/multi-model-and-cli.test.ts|tests/adversarial-regressions.test.ts) ;; *) [ -f \"$f\" ] && EXTRA=\"$EXTRA $f\" ;; esac; done; node --test tests/app.prop.ts tests/faults.test.ts $EXTRA'",
+    "test:wicket": "node --test 'tests/laws.prop.ts' 'tests/fixtures.test.ts' 'tests/multi-model-and-cli.test.ts' 'tests/adversarial-regressions.test.ts'",
+    "test": "npm run test:app && npm run test:wicket",
     "wicket": "node src/wicket/cli.ts"
   },
   "devDependencies": {

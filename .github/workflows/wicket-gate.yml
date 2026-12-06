@@ -150,7 +150,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write
       actions: read
       checks: write
     outputs:
@@ -188,6 +188,7 @@ jobs:
             --judge-result "$JUDGE_RESULT" \
             --ratchet-b64 "$RATCHET_B64" \
             --publish-github-check \
+            --comment-pr \
             --marker-digest-file "$DIGEST_FILE" \
             --summary-file "$GITHUB_STEP_SUMMARY"
           EXIT_CODE=$?

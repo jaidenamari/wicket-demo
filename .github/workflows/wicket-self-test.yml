@@ -1,0 +1,53 @@
+name: wicket-self-test
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/**"
+      - "policy/**"
+      - "src/wicket/**"
+      - "fixtures/**"
+      - "tests/laws.prop.ts"
+      - "tests/fixtures.test.ts"
+      - "tests/multi-model-and-cli.test.ts"
+      - "tests/adversarial-regressions.test.ts"
+      - "package.json"
+      - "package-lock.json"
+      - "tsconfig*.json"
+  push:
+    branches: [main]
+    paths:
+      - ".github/**"
+      - "policy/**"
+      - "src/wicket/**"
+      - "fixtures/**"
+      - "tests/laws.prop.ts"
+      - "tests/fixtures.test.ts"
+      - "tests/multi-model-and-cli.test.ts"
+      - "tests/adversarial-regressions.test.ts"
+      - "package.json"
+      - "package-lock.json"
+      - "tsconfig*.json"
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Node 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+      - name: Install dependencies & run Wicket gate property-law + regression suite
+        run: |
+          npm ci
+          npm run typecheck
+          npm run test:wicket

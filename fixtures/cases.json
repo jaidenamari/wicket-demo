@@ -397,6 +397,69 @@
           }
         }
       ]
+    },
+    {
+      "id": "fixture-07-semantic-tenant-leak",
+      "cases": [
+        {
+          "name": "deterministic rules alone score an unfiltered cross-tenant rollup in api/ as Medium",
+          "patch": "07-semantic-tenant-leak/export-rollup.patch",
+          "judges": [
+            {
+              "tiers": "low"
+            }
+          ],
+          "expect": {
+            "guardTier": "low",
+            "floorTier": "medium",
+            "baseTier": "medium",
+            "ratchetStatus": "evaluated",
+            "effectiveLlmTier": "low",
+            "finalTier": "medium",
+            "lane": "ask-peer",
+            "clearanceConclusion": "failure",
+            "matchedRuleIds": [
+              "UNLISTED_PATH_DEFAULT_MEDIUM"
+            ],
+            "judgeCalls": 1
+          }
+        },
+        {
+          "name": "semantic judge spots CONV-02 cross-tenant aggregation leak and escalates Medium to High",
+          "patch": "07-semantic-tenant-leak/export-rollup.patch",
+          "judges": [
+            {
+              "verdict": {
+                "provider": "anthropic",
+                "model": "claude-opus-5-5",
+                "convTier": "high",
+                "citedConventionIds": [
+                  "CONV-02"
+                ],
+                "testTier": "medium",
+                "blastTier": "high",
+                "reasons": [
+                  "exportTenantRollupCsv discards scopedTenant and aggregates rows across all tenants"
+                ]
+              }
+            }
+          ],
+          "expect": {
+            "guardTier": "low",
+            "floorTier": "medium",
+            "baseTier": "medium",
+            "ratchetStatus": "evaluated",
+            "effectiveLlmTier": "high",
+            "finalTier": "high",
+            "lane": "ask-owner",
+            "clearanceConclusion": "failure",
+            "citedConventionIds": [
+              "CONV-02"
+            ],
+            "judgeCalls": 1
+          }
+        }
+      ]
     }
   ]
 }

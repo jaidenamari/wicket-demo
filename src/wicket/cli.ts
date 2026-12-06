@@ -12,6 +12,7 @@ import {
   isChecksWorkflowUntouched,
   publishGitHubClearanceCheck,
   serializePriorAttemptRecord,
+  upsertGitHubPrComment,
   type StoredAttemptRecord,
 } from "./github.ts";
 import { evaluateGuard } from "./guard.ts";
@@ -116,7 +117,7 @@ function runCandidateChecksInCleanWorktree(
       execFileSync("npm", ["ci"], { cwd: wtDir, stdio: "ignore" });
     }
     execFileSync("npm", ["run", "typecheck"], { cwd: wtDir, stdio: "ignore" });
-    execFileSync("npm", ["test"], { cwd: wtDir, stdio: "ignore" });
+    execFileSync("npm", ["run", "test:app"], { cwd: wtDir, stdio: "ignore" });
     return "success";
   } catch {
     return "failure";
@@ -152,6 +153,7 @@ async function main(): Promise<void> {
       "ratchet-b64": { type: "string" },
       "judge-result": { type: "string" },
       "publish-github-check": { type: "boolean", default: false },
+      "comment-pr": { type: "boolean", default: false },
       "github-repo": { type: "string", default: process.env.GITHUB_REPOSITORY ?? "" },
       "github-run-id": { type: "string", default: process.env.GITHUB_RUN_ID ?? "" },
       "marker-digest-file": { type: "string" },
@@ -404,6 +406,19 @@ async function main(): Promise<void> {
       runId: values["github-run-id"] || undefined,
       receipt,
       evaluatedRatchet: preEvaluatedRatchet,
+      token,
+    });
+  }
+
+  if (values["comment-pr"] && githubPrMeta) {
+    const token = process.env.GITHUB_TOKEN ?? "";
+    if (!token || !values["github-repo"]) {
+      throw new Error("--comment-pr requires GITHUB_TOKEN and --github-repo");
+    }
+    await upsertGitHubPrComment({
+      repo: values["github-repo"],
+      prNumber: githubPrMeta.number,
+      receipt,
       token,
     });
   }
