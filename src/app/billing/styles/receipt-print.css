@@ -1,0 +1,7 @@
+@media print {
+  .receipt-sheet {
+    max-width: 680px;
+    margin: 0 auto;
+    color: #000000;
+  }
+}

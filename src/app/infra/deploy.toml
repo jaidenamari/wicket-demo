@@ -1,0 +1,5 @@
+[service]
+name = "wicket-sample-app"
+replicas = 2
+healthcheck_path = "/healthz"
+statement_timeout_ms = 5000

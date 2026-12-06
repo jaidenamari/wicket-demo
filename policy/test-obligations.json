@@ -1,0 +1,55 @@
+{
+  "shapes": {
+    "A_presentation": {
+      "description": "Named CSS layout/tokens/print stylesheets and plain Markdown docs",
+      "paths": [
+        "src/app/ui/styles/layout.css",
+        "src/app/ui/styles/tokens.css",
+        "src/app/billing/styles/receipt-print.css",
+        "README.md"
+      ],
+      "expectedAutomated": ["tsc"],
+      "expectZeroMockBloat": true,
+      "maxTestToCodeRatio": 0.5
+    },
+    "B_pure_logic": {
+      "description": "Pure domain math, pricing, ledger conservation, parsers, and gate rules",
+      "paths": [
+        "src/app/billing/money.ts",
+        "src/app/billing/discount.ts",
+        "src/app/lib/**/*.ts"
+      ],
+      "expectedAutomated": ["tsc", "node:test", "fast-check", "faults"],
+      "expectZeroMockBloat": true,
+      "maxTestToCodeRatio": 3.0
+    },
+    "C_stateful_workflow": {
+      "description": "API handlers, UI components, and stateful multi-step flows where PBT stops",
+      "paths": [
+        "src/app/api/**/*.ts",
+        "src/app/ui/**/*.ts",
+        "src/app/ui/**/*.tsx"
+      ],
+      "expectedAutomated": ["tsc", "node:test"],
+      "requireBehavioralIntegration": true,
+      "emitHumanChecklistWhenExternal": true,
+      "maxTestToCodeRatio": 3.0
+    },
+    "D_irreversible": {
+      "description": "Migrations, auth/session boundaries, billing ledger state, infra, webhooks",
+      "paths": [
+        "src/app/migrations/**",
+        "src/app/infra/**",
+        "src/app/auth/**",
+        "src/app/billing/ledger.ts",
+        "src/app/api/webhooks/**"
+      ],
+      "expectedAutomated": ["tsc", "node:test", "fast-check", "faults"],
+      "mandatoryHumanOwnerReview": true,
+      "requiredHumanChecks": [
+        "Verify migration lock/statement timeout behavior and N-1 backward compatibility",
+        "Verify rollback path if deploy aborts mid-rollout"
+      ]
+    }
+  }
+}

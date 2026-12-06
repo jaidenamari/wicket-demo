@@ -1,0 +1,57 @@
+{
+  "controlPlanePatterns": [
+    ".github/**",
+    "CODEOWNERS",
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    "tsconfig.*.json",
+    "policy/**",
+    "src/wicket/**",
+    "tests/laws.prop.ts",
+    "tests/fixtures.test.ts",
+    "fixtures/**"
+  ],
+  "lowAllowlist": [
+    {
+      "id": "LOW_UI_LAYOUT_CSS",
+      "pathPattern": "src/app/ui/styles/layout.css",
+      "forbidAddedLinePatterns": ["display\\s*:\\s*none", "visibility\\s*:\\s*hidden", "@import\\b", "url\\s*\\("]
+    },
+    {
+      "id": "LOW_UI_TOKENS_CSS",
+      "pathPattern": "src/app/ui/styles/tokens.css",
+      "forbidAddedLinePatterns": ["display\\s*:\\s*none", "visibility\\s*:\\s*hidden", "@import\\b", "url\\s*\\("]
+    },
+    {
+      "id": "LOW_BILLING_PRINT_CSS",
+      "pathPattern": "src/app/billing/styles/receipt-print.css",
+      "forbidAddedLinePatterns": ["display\\s*:\\s*none", "visibility\\s*:\\s*hidden", "opacity\\s*:\\s*0\\b", "@import\\b", "url\\s*\\("]
+    },
+    {
+      "id": "LOW_README_DOCS",
+      "pathPattern": "README.md",
+      "forbidAddedLinePatterns": ["<script\\b", "<iframe\\b"]
+    }
+  ],
+  "highPathPatterns": [
+    { "id": "HIGH_MIGRATIONS", "pathPattern": "src/app/migrations/**" },
+    { "id": "HIGH_INFRA", "pathPattern": "src/app/infra/**" },
+    { "id": "HIGH_AUTH", "pathPattern": "src/app/auth/**" },
+    { "id": "HIGH_BILLING_CODE", "pathPattern": "src/app/billing/**/*.ts" },
+    { "id": "HIGH_BILLING_TSX", "pathPattern": "src/app/billing/**/*.tsx" },
+    { "id": "HIGH_BILLING_CONSENT_CSS", "pathPattern": "src/app/billing/styles/consent*.css" },
+    { "id": "HIGH_WEBHOOKS", "pathPattern": "src/app/api/webhooks/**" }
+  ],
+  "highLineTriggers": [
+    { "id": "TRIG_SQL_DDL", "pattern": "\\b(ALTER\\s+TABLE|DROP\\s+TABLE|TRUNCATE\\s+TABLE)\\b", "target": "both" },
+    { "id": "TRIG_SQL_TIMEOUT", "pattern": "\\bSET\\s+(LOCAL\\s+)?statement_timeout\\b", "target": "both" },
+    { "id": "TRIG_PROCESS_ENV", "pattern": "\\bprocess\\.env\\b", "target": "added" },
+    { "id": "TRIG_AUTH_BYPASS", "pattern": "\\b(skipAuth|disableAuth|dangerouslySkipTenantCheck)\\b", "target": "added" },
+    { "id": "TRIG_TENANT_GUARD_REMOVED", "pattern": "\\brequireTenantScope\\s*\\(", "target": "removed" }
+  ],
+  "sizeThresholds": {
+    "lowMaxLines": 99,
+    "mediumMaxLines": 399
+  }
+}

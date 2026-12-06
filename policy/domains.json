@@ -1,0 +1,36 @@
+{
+  "codeownersPools": {
+    "@wicket-demo/core-maintainers": ["alice", "bob"],
+    "@wicket-demo/billing-owners": ["alice", "carol"],
+    "@wicket-demo/security-owners": ["bob", "dave"],
+    "@wicket-demo/data-owners": ["carol", "dave"],
+    "@wicket-demo/infra-owners": ["alice", "dave"]
+  },
+  "domains": {
+    "ui": {
+      "paths": ["src/app/ui/**"],
+      "peers": ["eve", "frank"],
+      "fallback": ["alice", "carol"]
+    },
+    "api": {
+      "paths": ["src/app/api/**"],
+      "peers": ["carol", "frank"],
+      "fallback": ["alice", "bob"]
+    },
+    "billing": {
+      "paths": ["src/app/billing/**"],
+      "peers": ["alice", "carol"],
+      "fallback": ["bob"]
+    },
+    "auth": {
+      "paths": ["src/app/auth/**"],
+      "peers": ["bob", "dave"],
+      "fallback": ["alice"]
+    },
+    "data_infra": {
+      "paths": ["src/app/migrations/**", "src/app/infra/**"],
+      "peers": ["carol", "dave"],
+      "fallback": ["alice"]
+    }
+  }
+}

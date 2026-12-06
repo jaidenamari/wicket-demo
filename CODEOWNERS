@@ -1,0 +1,15 @@
+# Wicket CODEOWNERS: kept narrow and pool-based (>=2 active maintainers, never a solo bottleneck).
+# Covers only existential / irreversible surfaces. Sub-domain peer pools live in policy/domains.json.
+
+/.github/                     @wicket-demo/core-maintainers
+/CODEOWNERS                   @wicket-demo/core-maintainers
+/package.json                 @wicket-demo/core-maintainers
+/package-lock.json            @wicket-demo/core-maintainers
+/tsconfig.json                @wicket-demo/core-maintainers
+/policy/                      @wicket-demo/core-maintainers
+/src/wicket/                  @wicket-demo/core-maintainers
+/src/app/migrations/          @wicket-demo/data-owners
+/src/app/infra/               @wicket-demo/infra-owners
+/src/app/auth/                @wicket-demo/security-owners
+/src/app/billing/             @wicket-demo/billing-owners
+/src/app/api/webhooks/        @wicket-demo/billing-owners
