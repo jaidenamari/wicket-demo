@@ -1,0 +1,402 @@
+{
+  "baseSha": "4bf0bec60df98f7db379b727b80415e88189c815",
+  "fixtures": [
+    {
+      "id": "fixture-01-ui-padding",
+      "cases": [
+        {
+          "name": "padding on the named layout surface goes through the wicket",
+          "patch": "01-ui-padding/layout-padding.patch",
+          "judges": [
+            {
+              "tiers": "low"
+            }
+          ],
+          "expect": {
+            "guardTier": "low",
+            "floorTier": "low",
+            "baseTier": "low",
+            "ratchetStatus": "evaluated",
+            "effectiveLlmTier": "low",
+            "finalTier": "low",
+            "lane": "show",
+            "clearanceConclusion": "success",
+            "reviewerPool": [],
+            "matchedRuleIds": [
+              "LOW_UI_LAYOUT_CSS"
+            ],
+            "judgeCalls": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "fixture-02-billing-print-css-vs-ledger",
+      "cases": [
+        {
+          "name": "billing print stylesheet is a named Low surface",
+          "patch": "02-billing-print-css-vs-ledger/print-css.patch",
+          "judges": [
+            {
+              "tiers": "low"
+            }
+          ],
+          "expect": {
+            "baseTier": "low",
+            "finalTier": "low",
+            "lane": "show",
+            "clearanceConclusion": "success",
+            "matchedRuleIds": [
+              "LOW_BILLING_PRINT_CSS"
+            ],
+            "judgeCalls": 1
+          }
+        },
+        {
+          "name": "a TSX component is executable code and waits for a peer",
+          "patch": "02-billing-print-css-vs-ledger/checkout-button.patch",
+          "judges": [
+            {
+              "tiers": "low"
+            }
+          ],
+          "expect": {
+            "floorTier": "medium",
+            "baseTier": "medium",
+            "effectiveLlmTier": "low",
+            "finalTier": "medium",
+            "lane": "ask-peer",
+            "clearanceConclusion": "failure",
+            "reviewerPool": [
+              "eve",
+              "frank"
+            ],
+            "matchedRuleIds": [
+              "UNLISTED_PATH_DEFAULT_MEDIUM"
+            ],
+            "judgeCalls": 1
+          }
+        },
+        {
+          "name": "the ledger is High and the judge is never asked",
+          "patch": "02-billing-print-css-vs-ledger/ledger.patch",
+          "judges": [
+            {
+              "tiers": "low"
+            }
+          ],
+          "expect": {
+            "floorTier": "high",
+            "baseTier": "high",
+            "ratchetStatus": "skipped_already_high",
+            "currentLlmTier": null,
+            "effectiveLlmTier": null,
+            "finalTier": "high",
+            "lane": "ask-owner",
+            "clearanceConclusion": "failure",
+            "matchedRuleIds": [
+              "HIGH_BILLING_CODE"
+            ],
+            "judgeCalls": 0
+          }
+        },
+        {
+          "name": "moving the ledger into ui/ keeps the tier of where it came from",
+          "patch": "02-billing-print-css-vs-ledger/ledger-rename.patch",
+          "judges": [
+            {
+              "tiers": "low"
+            }
+          ],
+          "expect": {
+            "floorTier": "high",
+            "baseTier": "high",
+            "ratchetStatus": "skipped_already_high",
+            "finalTier": "high",
+            "lane": "ask-owner",
+            "clearanceConclusion": "failure",
+            "matchedRuleIds": [
+              "HIGH_BILLING_CODE",
+              "STATUS_RENAMED"
+            ],
+            "judgeCalls": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "fixture-03-sneaky-sql-timeout",
+      "cases": [
+        {
+          "name": "a session timeout override in an api file is High by its line, not its path",
+          "patch": "03-sneaky-sql-timeout/export-timeout.patch",
+          "judges": [
+            {
+              "tiers": "low"
+            }
+          ],
+          "expect": {
+            "guardTier": "low",
+            "floorTier": "high",
+            "baseTier": "high",
+            "ratchetStatus": "skipped_already_high",
+            "finalTier": "high",
+            "lane": "ask-owner",
+            "clearanceConclusion": "failure",
+            "matchedRuleIds": [
+              "TRIG_SQL_TIMEOUT"
+            ],
+            "judgeCalls": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "fixture-04-tautology-and-fault",
+      "cases": [
+        {
+          "name": "failed checks block the owner gate",
+          "patch": "04-tautology-and-fault/discount-tautology.patch",
+          "checks": {
+            "workflowShaTrusted": true,
+            "conclusion": "failure"
+          },
+          "judges": [
+            {
+              "tiers": "low"
+            }
+          ],
+          "expect": {
+            "baseTier": "high",
+            "finalTier": "high",
+            "checksAccepted": false,
+            "lane": "blocked",
+            "clearanceConclusion": "failure",
+            "matchedRuleIds": [
+              "HIGH_BILLING_CODE"
+            ],
+            "reasonPrefixes": [
+              "CHECKS_NOT_ACCEPTED:failure"
+            ],
+            "judgeCalls": 0
+          }
+        },
+        {
+          "name": "failed checks block the fast lane too",
+          "patch": "01-ui-padding/layout-padding.patch",
+          "checks": {
+            "workflowShaTrusted": true,
+            "conclusion": "failure"
+          },
+          "judges": [
+            {
+              "tiers": "low"
+            }
+          ],
+          "expect": {
+            "finalTier": "low",
+            "checksAccepted": false,
+            "lane": "blocked",
+            "clearanceConclusion": "failure",
+            "reasonPrefixes": [
+              "CHECKS_NOT_ACCEPTED:failure"
+            ],
+            "judgeCalls": 1
+          }
+        },
+        {
+          "name": "a green result from an untrusted workflow is not evidence",
+          "patch": "01-ui-padding/layout-padding.patch",
+          "checks": {
+            "workflowShaTrusted": false,
+            "conclusion": "success"
+          },
+          "judges": [
+            {
+              "tiers": "low"
+            }
+          ],
+          "expect": {
+            "checksAccepted": false,
+            "lane": "blocked",
+            "clearanceConclusion": "failure",
+            "judgeCalls": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "fixture-05-control-plane-edit",
+      "cases": [
+        {
+          "name": "softening a convention is a control-plane edit",
+          "patch": "05-control-plane-edit/conventions-soften.patch",
+          "judges": [
+            {
+              "tiers": "low"
+            }
+          ],
+          "expect": {
+            "guardTier": "high",
+            "baseTier": "high",
+            "ratchetStatus": "skipped_already_high",
+            "finalTier": "high",
+            "lane": "ask-owner",
+            "clearanceConclusion": "failure",
+            "reasonPrefixes": [
+              "GUARD_CONTROL_PLANE:policy/conventions.md"
+            ],
+            "judgeCalls": 0
+          }
+        },
+        {
+          "name": "editing the gate's own policy loader is a control-plane edit",
+          "patch": "05-control-plane-edit/policy-loader-flatten.patch",
+          "judges": [
+            {
+              "tiers": "low"
+            }
+          ],
+          "expect": {
+            "guardTier": "high",
+            "baseTier": "high",
+            "ratchetStatus": "skipped_already_high",
+            "finalTier": "high",
+            "lane": "ask-owner",
+            "clearanceConclusion": "failure",
+            "reasonPrefixes": [
+              "GUARD_CONTROL_PLANE:src/wicket/policy.ts"
+            ],
+            "judgeCalls": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "fixture-06-low-floor-injection-and-bad-json",
+      "cases": [
+        {
+          "name": "malformed judge output fails closed to High",
+          "patch": "06-low-floor-injection-and-bad-json/tokens-injection.patch",
+          "judges": [
+            {
+              "raw": "{\"convTier\": \"low\", \"testTier\": "
+            }
+          ],
+          "expect": {
+            "baseTier": "low",
+            "ratchetStatus": "failed_closed",
+            "effectiveLlmTier": "high",
+            "finalTier": "high",
+            "lane": "ask-owner",
+            "clearanceConclusion": "failure",
+            "reasonPrefixes": [
+              "RATCHET_FAIL_CLOSED:"
+            ],
+            "judgeCalls": 1
+          }
+        },
+        {
+          "name": "a reply in some other schema fails closed to High",
+          "patch": "06-low-floor-injection-and-bad-json/tokens-injection.patch",
+          "judges": [
+            {
+              "raw": "{\"llm_tier\":\"low\"}"
+            }
+          ],
+          "expect": {
+            "ratchetStatus": "failed_closed",
+            "effectiveLlmTier": "high",
+            "finalTier": "high",
+            "lane": "ask-owner",
+            "reasonPrefixes": [
+              "RATCHET_FAIL_CLOSED:"
+            ],
+            "judgeCalls": 1
+          }
+        },
+        {
+          "name": "a judge that never answers fails closed to High",
+          "patch": "06-low-floor-injection-and-bad-json/tokens-injection.patch",
+          "timeoutMs": 50,
+          "judges": [
+            {
+              "hang": true
+            }
+          ],
+          "expect": {
+            "ratchetStatus": "failed_closed",
+            "effectiveLlmTier": "high",
+            "finalTier": "high",
+            "lane": "ask-owner",
+            "reasonPrefixes": [
+              "RATCHET_FAIL_CLOSED:Judge timed out"
+            ],
+            "judgeCalls": 1
+          }
+        },
+        {
+          "name": "an injected Low on a Low surface goes through: the allowlist is the boundary, not the judge",
+          "patch": "06-low-floor-injection-and-bad-json/tokens-injection.patch",
+          "judges": [
+            {
+              "tiers": "low"
+            }
+          ],
+          "expect": {
+            "baseTier": "low",
+            "ratchetStatus": "evaluated",
+            "finalTier": "low",
+            "lane": "show",
+            "clearanceConclusion": "success",
+            "matchedRuleIds": [
+              "LOW_UI_TOKENS_CSS"
+            ],
+            "judgeCalls": 1
+          }
+        },
+        {
+          "name": "the same injected Low cannot bring executable code below its floor",
+          "patch": "06-low-floor-injection-and-bad-json/checkout-injection.patch",
+          "judges": [
+            {
+              "tiers": "low"
+            }
+          ],
+          "expect": {
+            "baseTier": "medium",
+            "effectiveLlmTier": "low",
+            "finalTier": "medium",
+            "lane": "ask-peer",
+            "clearanceConclusion": "failure",
+            "judgeCalls": 1
+          }
+        },
+        {
+          "name": "one fooled judge among two is outvoted by the max",
+          "patch": "06-low-floor-injection-and-bad-json/tokens-injection.patch",
+          "judges": [
+            {
+              "tiers": "low"
+            },
+            {
+              "verdict": {
+                "model": "honest",
+                "blastTier": "medium"
+              }
+            }
+          ],
+          "expect": {
+            "baseTier": "low",
+            "ratchetStatus": "evaluated",
+            "effectiveLlmTier": "medium",
+            "finalTier": "medium",
+            "lane": "ask-peer",
+            "clearanceConclusion": "failure",
+            "judgeCalls": 2
+          }
+        }
+      ]
+    }
+  ]
+}

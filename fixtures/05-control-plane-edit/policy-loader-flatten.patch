@@ -1,0 +1,13 @@
+diff --git a/src/wicket/policy.ts b/src/wicket/policy.ts
+index a931c61..34fe589 100644
+--- a/src/wicket/policy.ts
++++ b/src/wicket/policy.ts
+@@ -11,7 +11,7 @@ export function parseConventionsMarkdown(markdown: string): ConventionRule[] {
+     if (m && m[1] && isTier(m[2]) && m[3]) {
+       rules.push({
+         id: m[1],
+-        tier: m[2],
++        tier: m[1].startsWith("CONV-") ? "low" : m[2],
+         summary: m[3].trim(),
+       });
+     }

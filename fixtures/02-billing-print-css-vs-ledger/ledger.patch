@@ -1,0 +1,13 @@
+diff --git a/src/app/billing/ledger.ts b/src/app/billing/ledger.ts
+index 90e0f0c..99749fd 100644
+--- a/src/app/billing/ledger.ts
++++ b/src/app/billing/ledger.ts
+@@ -17,7 +17,7 @@ export class DoubleEntryLedger {
+       throw new RangeError("Transfer amountCents must be strictly positive");
+     }
+     if (!entry.tenantId.trim()) {
+-      throw new Error("Missing tenantId");
++      throw new Error("Missing tenantId on ledger transfer");
+     }
+     if (entry.debitAccount === entry.creditAccount) {
+       throw new Error("debitAccount and creditAccount must differ");

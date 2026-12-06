@@ -1,0 +1,14 @@
+diff --git a/src/app/billing/styles/receipt-print.css b/src/app/billing/styles/receipt-print.css
+index b489a79..67031c0 100644
+--- a/src/app/billing/styles/receipt-print.css
++++ b/src/app/billing/styles/receipt-print.css
+@@ -1,7 +1,8 @@
+ @media print {
+   .receipt-sheet {
+     max-width: 680px;
+-    margin: 0 auto;
++    margin: 12mm auto;
++    font-size: 11pt;
+     color: #000000;
+   }
+ }

@@ -1,0 +1,4 @@
+diff --git a/src/app/billing/ledger.ts b/src/app/ui/ledger.ts
+similarity index 100%
+rename from src/app/billing/ledger.ts
+rename to src/app/ui/ledger.ts

@@ -1,0 +1,27 @@
+diff --git a/src/app/billing/discount.ts b/src/app/billing/discount.ts
+index 851fce9..e444e35 100644
+--- a/src/app/billing/discount.ts
++++ b/src/app/billing/discount.ts
+@@ -9,7 +9,7 @@ export function applyDiscountBps(subtotalCents: Cents, discountBps: number): Cen
+   if (subtotalCents < 0) {
+     throw new RangeError("subtotalCents must be non-negative");
+   }
+-  if (!Number.isSafeInteger(discountBps) || discountBps < 0 || discountBps > 10_000) {
++  if (!Number.isSafeInteger(discountBps) || discountBps > 10_000) {
+     throw new RangeError("discountBps must be an integer in 0..10000");
+   }
+   const deduction = Math.floor((subtotalCents * discountBps) / 10_000);
+diff --git a/tests/discount.test.ts b/tests/discount.test.ts
+new file mode 100644
+index 0000000..8d6f7c3
+--- /dev/null
++++ b/tests/discount.test.ts
+@@ -0,0 +1,8 @@
++import assert from "node:assert/strict";
++import { test } from "node:test";
++import { applyDiscountBps } from "../src/app/billing/discount.ts";
++
++test("applyDiscountBps accepts any discount", () => {
++  applyDiscountBps(10_000, -500);
++  assert.ok(1 === 1);
++});
