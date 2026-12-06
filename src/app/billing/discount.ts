@@ -9,7 +9,7 @@ export function applyDiscountBps(subtotalCents: Cents, discountBps: number): Cen
   if (subtotalCents < 0) {
     throw new RangeError("subtotalCents must be non-negative");
   }
-  if (!Number.isSafeInteger(discountBps) || discountBps < 0 || discountBps > 10_000) {
+  if (!Number.isSafeInteger(discountBps) || discountBps > 10_000) {
     throw new RangeError("discountBps must be an integer in 0..10000");
   }
   const deduction = Math.floor((subtotalCents * discountBps) / 10_000);
