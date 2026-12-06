@@ -4,8 +4,6 @@
 
 Asking engineers to self-label `Risk: Low` on a pull-request template is process theatre: labels drift toward `Low` under deadline pressure, and reviewers still skim everything at the same speed. Wicket replaces self-reported risk checkboxes with an **up-only mechanical gate**—combining a deterministic base-branch floor, isolated property and fault checks, and a stateless LLM ratchet that can only **raise** scrutiny, never vote a deterministic rule down.
 
-For a 15-minute live presenter script and copy-paste walkthrough, see **[DEMO.md](DEMO.md)**.
-
 ## Stack & Footprint
 
 - **Runtime:** Node.js `>= 24` using native TypeScript execution and built-in `node:test`.

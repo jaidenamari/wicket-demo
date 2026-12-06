@@ -14,6 +14,52 @@ export interface AnthropicWifConfig {
   oidcRequestToken?: string;
 }
 
+function sanitizeErrorText(raw: string, maxChars = 200): string {
+  return raw.replace(/[<>\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().slice(0, maxChars);
+}
+
+async function formatAnthropicHttpError(
+  prefix: string,
+  res: Response,
+  signal?: AbortSignal
+): Promise<string> {
+  let detail = "";
+  try {
+    const raw = await readBoundedResponseText(res, 4096, signal);
+    if (raw.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(raw) as {
+          error?: { type?: unknown; message?: unknown } | string;
+          error_description?: unknown;
+        };
+        if (parsed.error && typeof parsed.error === "object") {
+          const errType =
+            typeof parsed.error.type === "string" ? sanitizeErrorText(parsed.error.type, 64) : "";
+          const errMsg =
+            typeof parsed.error.message === "string"
+              ? sanitizeErrorText(parsed.error.message, 200)
+              : "";
+          detail = errType && errMsg ? `${errType}: ${errMsg}` : errType || errMsg;
+        } else if (typeof parsed.error === "string") {
+          const errCode = sanitizeErrorText(parsed.error, 64);
+          const errDesc =
+            typeof parsed.error_description === "string"
+              ? sanitizeErrorText(parsed.error_description, 200)
+              : "";
+          detail = errCode && errDesc ? `${errCode}: ${errDesc}` : errCode || errDesc;
+        } else {
+          detail = sanitizeErrorText(raw, 200);
+        }
+      } catch {
+        detail = sanitizeErrorText(raw, 200);
+      }
+    }
+  } catch {
+    await res.body?.cancel().catch(() => {});
+  }
+  return detail ? `${prefix}: HTTP ${res.status} (${detail})` : `${prefix}: HTTP ${res.status}`;
+}
+
 /**
  * Acquire a short-lived Anthropic access token (`sk-ant-oat01-...`) via Workload Identity Federation (WIF):
  * 1. Reads a pre-fetched JWT from `ANTHROPIC_IDENTITY_TOKEN_FILE` OR fetches one directly from GitHub Actions'
@@ -76,8 +122,9 @@ export async function exchangeAnthropicWifToken(options: {
     body: JSON.stringify(payload),
   });
   if (!tokenRes.ok) {
-    await tokenRes.body?.cancel().catch(() => {});
-    throw new Error(`Anthropic WIF token exchange failed: HTTP ${tokenRes.status}`);
+    throw new Error(
+      await formatAnthropicHttpError("Anthropic WIF token exchange failed", tokenRes, signal)
+    );
   }
   const tokenRaw = await readBoundedResponseText(tokenRes, maxResponseBytes, signal);
   const tokenJson = JSON.parse(tokenRaw) as { access_token?: unknown };
@@ -102,7 +149,7 @@ export function createAnthropicJudge(options?: {
     /\/+$/,
     ""
   );
-  const maxResponseBytes = options?.maxResponseBytes ?? 65_536;
+  const maxResponseBytes = options?.maxResponseBytes ?? 262_144;
 
   const resolveWif = (): AnthropicWifConfig | undefined => {
     if (options?.wif) return options.wif;
@@ -127,11 +174,12 @@ export function createAnthropicJudge(options?: {
     input: JudgeInput,
     runOptions?: JudgeRunOptions
   ): Promise<JudgeVerdict> => {
+    const apiVersion = process.env.ANTHROPIC_API_VERSION ?? "2026-10-21";
     const authHeaders: Record<string, string> = {};
     const wif = resolveWif();
 
     if (apiKey) {
-      authHeaders["x-api-key"] = apiKey;
+      authHeaders.authorization = `Bearer ${apiKey}`;
     } else if (staticBearer) {
       authHeaders.authorization = `Bearer ${staticBearer}`;
     } else if (wif) {
@@ -147,18 +195,19 @@ export function createAnthropicJudge(options?: {
       );
     }
 
+    // Anthropic API 2026-10-21 rejects sampling parameters (`temperature`, `top_p`, `top_k`) with HTTP 400,
+    // and counts `claude-opus-5-5` adaptive thinking tokens toward `max_tokens`.
     const res = await fetch(`${baseUrl}/v1/messages`, {
       method: "POST",
       signal: runOptions?.signal,
       headers: {
         "content-type": "application/json",
-        "anthropic-version": process.env.ANTHROPIC_API_VERSION ?? "2026-10-21",
+        "anthropic-version": apiVersion,
         ...authHeaders,
       },
       body: JSON.stringify({
         model,
-        max_tokens: 1024,
-        temperature: 0,
+        max_tokens: 8192,
         system: buildJudgeSystemPrompt(
           input.allowedConventionIds,
           input.conventions,
@@ -169,14 +218,17 @@ export function createAnthropicJudge(options?: {
     });
 
     if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      throw new Error(`Anthropic HTTP ${res.status}`);
+      throw new Error(await formatAnthropicHttpError("Anthropic", res, runOptions?.signal));
     }
     const wireText = await readBoundedResponseText(res, maxResponseBytes, runOptions?.signal);
     const body = JSON.parse(wireText) as {
       content?: Array<{ type: string; text?: string }>;
     };
-    const text = body.content?.find((c) => c.type === "text")?.text?.trim() ?? "";
+    const text = (body.content ?? [])
+      .filter((c) => c.type === "text" && typeof c.text === "string")
+      .map((c) => c.text)
+      .join("\n")
+      .trim();
     const jsonMatch = /\{[\s\S]*\}/.exec(text);
     if (!jsonMatch) {
       throw new Error("Anthropic response contained no JSON object");

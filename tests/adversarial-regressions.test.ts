@@ -815,9 +815,45 @@ describe("Trust-Boundary & Engine Regressions", () => {
       assert.equal(oauthBody.federation_rule_id, "fdrl_demo123");
       assert.equal(oauthBody.service_account_id, "svac_demo123");
 
-      // Step 3: Messages API uses Bearer sk-ant-oat01-ephemeral and NO x-api-key header
+      // Step 3: Messages API uses Bearer sk-ant-oat01-ephemeral, NO x-api-key header, and NO sampling params under 2026-10-21
       assert.equal(calls[2]!.headers.authorization, "Bearer sk-ant-oat01-ephemeral");
       assert.equal(calls[2]!.headers["x-api-key"], undefined);
+      const msgPayload = JSON.parse(calls[2]!.body!) as Record<string, unknown>;
+      assert.equal("temperature" in msgPayload, false, "Anthropic 2026-10-21 forbids temperature");
+      assert.equal("top_p" in msgPayload, false);
+      assert.equal("top_k" in msgPayload, false);
+      assert.ok(typeof msgPayload.max_tokens === "number" && msgPayload.max_tokens >= 4096);
+
+      // Step 4: Non-OK Anthropic response includes error.type + first 200 chars of error.message in RATCHET_FAIL_CLOSED
+      const longMsg = "temperature: Extra inputs are not permitted — " + "x".repeat(240);
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            type: "error",
+            error: { type: "invalid_request_error", message: longMsg },
+          }),
+          { status: 400, headers: { "content-type": "application/json" } }
+        );
+      const errJudge = createAnthropicJudge({
+        authToken: "sk-ant-oat01-ephemeral",
+        baseUrl: "https://api.anthropic.example",
+        model: "claude-opus-5-5",
+      });
+      const errReceipt = await routeCandidate({
+        manifest: baseCssManifest,
+        policy,
+        checks: greenChecks,
+        judges: [errJudge],
+      });
+      assert.equal(errReceipt.ratchetStatus, "failed_closed");
+      assert.ok(
+        errReceipt.reasons.some(
+          (r) =>
+            r.startsWith("RATCHET_FAIL_CLOSED:Anthropic: HTTP 400 (invalid_request_error: temperature: Extra inputs are not permitted") &&
+            r.length <= 285
+        ),
+        `Expected structured Anthropic 400 error reason, got: ${JSON.stringify(errReceipt.reasons)}`
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }

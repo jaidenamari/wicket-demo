@@ -501,12 +501,12 @@ export async function evaluateRatchet(options: {
       combinedTier = maxTier(combinedTier, modelTier);
 
       for (const check of parsed.humanChecks) humanChecks.add(check);
-      for (const r of parsed.reasons) reasons.add(`[${provider}/${model}] ${r}`);
+      for (const r of parsed.reasons) reasons.add(`[${provider}/${model}] ${r}`.slice(0, 300));
     } catch (err) {
       failedClosed = true;
       combinedTier = "high";
       const msg = err instanceof Error ? err.message : String(err);
-      reasons.add(`RATCHET_FAIL_CLOSED:${msg.slice(0, 120)}`);
+      reasons.add(`RATCHET_FAIL_CLOSED:${escapePlainText(msg).slice(0, 260)}`);
     }
   }
 

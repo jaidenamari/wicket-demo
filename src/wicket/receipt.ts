@@ -87,6 +87,13 @@ export function formatMarkdownReceipt(receipt: ClearanceReceipt): string {
     lines.push(`- **Matched rules:** ${ruleTags.slice(0, 8).map((t) => `\`${t}\``).join(", ")}`);
   }
 
+  const notableReasons = receipt.reasons.filter(
+    (r) => r.startsWith("[") || r.startsWith("RATCHET_FAIL_CLOSED:")
+  );
+  if (notableReasons.length > 0) {
+    lines.push(`- **Judge notes:** ${notableReasons.slice(0, 3).join("; ")}`);
+  }
+
   if (receipt.humanChecks.length > 0) {
     lines.push(`- **Verify manually:** ${receipt.humanChecks.slice(0, 3).join("; ")}`);
   }
